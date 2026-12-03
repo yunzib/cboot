@@ -168,7 +168,9 @@ public:
     virtual connection_lease acquire() = 0;
 
     /** @brief 本数据源使用的 SQL 方言；引用在 DataSource 生命周期内有效 */
-    virtual const dialect& dialect() const = 0;
+    // 返回类型显式限定 orm::dialect：成员名与类型名同名时，未限定写法在
+    // GCC16 会触发 -Wchanges-meaning（error）；限定后按类型解析，语义不变
+    virtual const orm::dialect& dialect() const = 0;
 };
 
 } // namespace orm

@@ -1,6 +1,14 @@
 # 测试按包/职责分类：meta / core / app / schedule / json / config / aop / async / web
 # 负面用例统一放 negative/，基准工具放 bench/。
 
+# 引擎后端变体命名：同一份用例源码按平台选后端（CBOOT_TEST_IO=1），
+# Windows 跑 IOCP、Linux 跑 epoll；变体 target/test 名随平台后缀区分。
+if(WIN32)
+    set(CBOOT_ENGINE_SUFFIX iocp)
+else()
+    set(CBOOT_ENGINE_SUFFIX epoll)
+endif()
+
 # ── meta ────────────────────────────────────────────────────────────────
 add_executable(cboot_smoke_reflect meta/smoke_reflect.cpp)
 target_link_libraries(cboot_smoke_reflect PRIVATE cboot_meta)
@@ -112,11 +120,12 @@ add_executable(cboot_web_server_smoke web/web_server_smoke.cpp)
 target_link_libraries(cboot_web_server_smoke PRIVATE cboot_web)
 add_test(NAME web_server_smoke COMMAND cboot_web_server_smoke)
 
-# 同一份协议测试跑 IOCP 后端（Windows 完成端口）
-add_executable(cboot_web_server_iocp_smoke web/web_server_smoke.cpp)
-target_compile_definitions(cboot_web_server_iocp_smoke PRIVATE CBOOT_TEST_IO=1)
-target_link_libraries(cboot_web_server_iocp_smoke PRIVATE cboot_web)
-add_test(NAME web_server_iocp_smoke COMMAND cboot_web_server_iocp_smoke)
+# 同一份协议测试跑平台引擎后端（Windows=IOCP / Linux=epoll）
+add_executable(cboot_web_server_${CBOOT_ENGINE_SUFFIX}_smoke web/web_server_smoke.cpp)
+target_compile_definitions(cboot_web_server_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE CBOOT_TEST_IO=1)
+target_link_libraries(cboot_web_server_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE cboot_web)
+add_test(NAME web_server_${CBOOT_ENGINE_SUFFIX}_smoke
+         COMMAND cboot_web_server_${CBOOT_ENGINE_SUFFIX}_smoke)
 
 add_executable(cboot_class_smoke web/class_smoke.cpp)
 target_link_libraries(cboot_class_smoke PRIVATE cboot_web)
@@ -126,45 +135,49 @@ add_executable(cboot_backend_select_smoke web/backend_select_smoke.cpp)
 target_link_libraries(cboot_backend_select_smoke PRIVATE cboot_web)
 add_test(NAME backend_select_smoke COMMAND cboot_backend_select_smoke)
 
-# 背压（max_connections → 503）：线程 / IOCP 双后端
+# 背压（max_connections → 503）：线程 / 平台引擎双后端
 add_executable(cboot_backpressure_smoke web/backpressure_smoke.cpp)
 target_link_libraries(cboot_backpressure_smoke PRIVATE cboot_web)
 add_test(NAME backpressure_smoke COMMAND cboot_backpressure_smoke)
 
-add_executable(cboot_backpressure_iocp_smoke web/backpressure_smoke.cpp)
-target_compile_definitions(cboot_backpressure_iocp_smoke PRIVATE CBOOT_TEST_IO=1)
-target_link_libraries(cboot_backpressure_iocp_smoke PRIVATE cboot_web)
-add_test(NAME backpressure_iocp_smoke COMMAND cboot_backpressure_iocp_smoke)
+add_executable(cboot_backpressure_${CBOOT_ENGINE_SUFFIX}_smoke web/backpressure_smoke.cpp)
+target_compile_definitions(cboot_backpressure_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE CBOOT_TEST_IO=1)
+target_link_libraries(cboot_backpressure_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE cboot_web)
+add_test(NAME backpressure_${CBOOT_ENGINE_SUFFIX}_smoke
+         COMMAND cboot_backpressure_${CBOOT_ENGINE_SUFFIX}_smoke)
 
-# 请求级超时（handler SLA → 504）：线程 / IOCP 双后端
+# 请求级超时（handler SLA → 504）：线程 / 平台引擎双后端
 add_executable(cboot_handler_timeout_smoke web/handler_timeout_smoke.cpp)
 target_link_libraries(cboot_handler_timeout_smoke PRIVATE cboot_web)
 add_test(NAME handler_timeout_smoke COMMAND cboot_handler_timeout_smoke)
 
-add_executable(cboot_handler_timeout_iocp_smoke web/handler_timeout_smoke.cpp)
-target_compile_definitions(cboot_handler_timeout_iocp_smoke PRIVATE CBOOT_TEST_IO=1)
-target_link_libraries(cboot_handler_timeout_iocp_smoke PRIVATE cboot_web)
-add_test(NAME handler_timeout_iocp_smoke COMMAND cboot_handler_timeout_iocp_smoke)
+add_executable(cboot_handler_timeout_${CBOOT_ENGINE_SUFFIX}_smoke web/handler_timeout_smoke.cpp)
+target_compile_definitions(cboot_handler_timeout_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE CBOOT_TEST_IO=1)
+target_link_libraries(cboot_handler_timeout_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE cboot_web)
+add_test(NAME handler_timeout_${CBOOT_ENGINE_SUFFIX}_smoke
+         COMMAND cboot_handler_timeout_${CBOOT_ENGINE_SUFFIX}_smoke)
 
-# 停机排空 + 连接观测：线程 / IOCP 双后端
+# 停机排空 + 连接观测：线程 / 平台引擎双后端
 add_executable(cboot_drain_smoke web/drain_smoke.cpp)
 target_link_libraries(cboot_drain_smoke PRIVATE cboot_web)
 add_test(NAME drain_smoke COMMAND cboot_drain_smoke)
 
-add_executable(cboot_drain_iocp_smoke web/drain_smoke.cpp)
-target_compile_definitions(cboot_drain_iocp_smoke PRIVATE CBOOT_TEST_IO=1)
-target_link_libraries(cboot_drain_iocp_smoke PRIVATE cboot_web)
-add_test(NAME drain_iocp_smoke COMMAND cboot_drain_iocp_smoke)
+add_executable(cboot_drain_${CBOOT_ENGINE_SUFFIX}_smoke web/drain_smoke.cpp)
+target_compile_definitions(cboot_drain_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE CBOOT_TEST_IO=1)
+target_link_libraries(cboot_drain_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE cboot_web)
+add_test(NAME drain_${CBOOT_ENGINE_SUFFIX}_smoke
+         COMMAND cboot_drain_${CBOOT_ENGINE_SUFFIX}_smoke)
 
-# handler offload（执行器隔离：慢 handler 不阻塞并发快请求）：线程 / IOCP
+# handler offload（执行器隔离：慢 handler 不阻塞并发快请求）：线程 / 平台引擎
 add_executable(cboot_offload_smoke web/offload_smoke.cpp)
 target_link_libraries(cboot_offload_smoke PRIVATE cboot_web)
 add_test(NAME offload_smoke COMMAND cboot_offload_smoke)
 
-add_executable(cboot_offload_iocp_smoke web/offload_smoke.cpp)
-target_compile_definitions(cboot_offload_iocp_smoke PRIVATE CBOOT_TEST_IO=1)
-target_link_libraries(cboot_offload_iocp_smoke PRIVATE cboot_web)
-add_test(NAME offload_iocp_smoke COMMAND cboot_offload_iocp_smoke)
+add_executable(cboot_offload_${CBOOT_ENGINE_SUFFIX}_smoke web/offload_smoke.cpp)
+target_compile_definitions(cboot_offload_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE CBOOT_TEST_IO=1)
+target_link_libraries(cboot_offload_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE cboot_web)
+add_test(NAME offload_${CBOOT_ENGINE_SUFFIX}_smoke
+         COMMAND cboot_offload_${CBOOT_ENGINE_SUFFIX}_smoke)
 
 # ── bench：非 ctest 用例，手动运行 ──────────────────────────────────────
 add_executable(cboot_bench bench/bench.cpp)
@@ -232,8 +245,8 @@ set_tests_properties(
     aop_smoke lifecycle_aspect_smoke method_aspect_smoke
     autoscan_smoke async_smoke backend_select_smoke access_smoke
     metrics_smoke ratelimit_smoke
-    backpressure_smoke backpressure_iocp_smoke
-    handler_timeout_smoke handler_timeout_iocp_smoke
-    drain_smoke drain_iocp_smoke
-    offload_smoke offload_iocp_smoke
+    backpressure_smoke backpressure_${CBOOT_ENGINE_SUFFIX}_smoke
+    handler_timeout_smoke handler_timeout_${CBOOT_ENGINE_SUFFIX}_smoke
+    drain_smoke drain_${CBOOT_ENGINE_SUFFIX}_smoke
+    offload_smoke offload_${CBOOT_ENGINE_SUFFIX}_smoke
     PROPERTIES TIMEOUT 30)

@@ -1,8 +1,9 @@
 module;
 
-// GCC16 模块边界守卫（kwik-ui 同款）：windows.h→stdlib.h→mm_malloc→xmmintrin
-// 文本链与 import std 的同名声明产生语言链接冲突——C 标准头直取 mingw 纯 C
-// 版本 + 预置 intrin guard（声明仍由 import std 提供，用户代码无感）
+// GCC16 模块边界守卫（kwik-ui 同款，仅 Windows）：windows.h→stdlib.h→mm_malloc
+// →xmmintrin 文本链与 import std 的同名声明产生语言链接冲突——C 标准头直取
+// mingw 纯 C 版本 + 预置 intrin guard（声明仍由 import std 提供，用户代码无感）
+// Linux 走 POSIX 头，无该冲突；两平台在全局片段内统一 SOCKET/SD_* 口径。
 #define _GLIBCXX_INCLUDE_NEXT_C_HEADERS 1
 #define _MM_MALLOC_H_INCLUDED
 #define _X86INTRIN_H_INCLUDED
@@ -14,8 +15,22 @@ module;
 #define _CPUID_H_INCLUDED
 
 #define WIN32_LEAN_AND_MEAN
+#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+// POSIX：把句柄口径对齐 winsock（int / -1 / SD_*），实现单元复用同一套
+// 调用写法；SOCKET 不是标准 POSIX 名称，这里在模块全局片段内定义，
+// 仅接口单元自身语义使用（导出类只把它用于私有成员，import 方无需可见）。
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+
+using SOCKET = int;
+inline constexpr SOCKET INVALID_SOCKET = -1;
+constexpr int SD_SEND = SHUT_WR;    // shutdown 半关闭（与 winsock 同名，语义一致）
+constexpr int SD_BOTH = SHUT_RDWR;
+#endif
 
 export module cboot.web.server;
 
@@ -83,12 +98,13 @@ namespace detail {
     /** @brief 查表分发：threads 后端不经此表（server.cpp 内嵌实现） */
     const backend_ops* backend_for(server_io io);
 
-    // 平台启动缝：winsock 生命周期收进 helper——server 类不裸露平台细节
-    // 实现于 src/web/server.cpp；POSIX 分支随平台迁移启用
+    // 平台启动缝：winsock/POSIX 生命周期收进 helper——server 类不裸露平台细节
+    // 实现于 src/server.cpp（Windows: WSAStartup/closesocket；POSIX: 空操作/close）
     void net_startup();               // Windows: WSAStartup；POSIX: 空操作
     void net_teardown();              // Windows: WSACleanup；POSIX: 空操作
     void net_close_socket(SOCKET s);  // Windows: closesocket；POSIX: close
     void net_shutdown_both(SOCKET s); // Windows: SD_BOTH；POSIX: SHUT_RDWR
+    void net_shutdown_send(SOCKET s); // Windows: SD_SEND；POSIX: SHUT_WR
 } // namespace detail
 
 /** @brief 服务器配置（可扩展；避免位置参数膨胀） */

@@ -5,26 +5,22 @@
 //   3. 慢 handler 在飞时 offload_inflight() >= 1（观测缝）
 //   4. offload_workers = 0（内联模式）回归：请求正常
 // 构建时注入 CBOOT_TEST_IO=1 切换 IOCP 后端（offload 仅引擎后端生效）
-// GCC16 模块边界守卫
-#define _GLIBCXX_INCLUDE_NEXT_C_HEADERS 1
-#define _MM_MALLOC_H_INCLUDED
-#define _X86INTRIN_H_INCLUDED
-#define _IMMINTRIN_H_INCLUDED
-#define _XMMINTRIN_H_INCLUDED
-#define _EMMINTRIN_H_INCLUDED
-#define _PMMINTRIN_H_INCLUDED
-#define _PMMINTRIN_H_INCLUDED
-#define _CPUID_H_INCLUDED
-
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "test_socket.h"
 
 import cboot.web.http;
 import cboot.web.server;
 import std;
 
 #ifndef CBOOT_TEST_IO
-#define CBOOT_TEST_IO 0
+#define CBOOT_TEST_IO 0        // 0 = threads 后端；1 = 平台引擎后端（构建时注入）
+#endif
+
+// 引擎后端按平台映射（target 命名与 test/CMakeLists 的 _iocp/_epoll 变体一致）
+constexpr server_io kEngineIo =
+#if defined(_WIN32)
+    server_io::iocp;
+#else
+    server_io::epoll;
 #endif
 
 struct SlowApi {
@@ -39,9 +35,7 @@ struct SlowApi {
 
 SOCKET connect_to(unsigned short port) {
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    DWORD tmo = 8000;
-    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&tmo), sizeof tmo);
+    test_socket::set_recv_timeout(s, 8000);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -89,7 +83,7 @@ int main() {
     constexpr bool kEngine = CBOOT_TEST_IO != 0;
 
     server_config cfg{.port = 0, .workers = 1};   // 单 IO worker：隔离效果最严苛
-    cfg.io = CBOOT_TEST_IO ? server_io::iocp : server_io::threads;
+    cfg.io = CBOOT_TEST_IO ? kEngineIo : server_io::threads;
     cfg.offload_workers = CBOOT_TEST_IO ? 2 : 0;  // threads 后端恒内联
     cfg.shutdown_grace_ms = 5'000;
 
@@ -147,7 +141,7 @@ int main() {
     // ── 4：内联模式（offload_workers=0）回归 ──
     {
         server_config cfg2{.port = 0, .workers = 1};
-        cfg2.io = CBOOT_TEST_IO ? server_io::iocp : server_io::threads;
+        cfg2.io = CBOOT_TEST_IO ? kEngineIo : server_io::threads;
         cfg2.offload_workers = 0;                 // 0 = 内联（旧行为）
         server srv2(cfg2);
         srv2.mount(api);

@@ -26,6 +26,27 @@
         "CMAKE_CXX_COMPILER": "C:/software/x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1/mingw64/bin/g++.exe",
         "CBOOT_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "gcc-linux",
+      "displayName": "GCC 16.2（Linux 源码安装）——Debug 档",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-linux-gcc162",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "TRUE",
+        "CMAKE_CXX_COMPILER": "$env{HOME}/.local/gcc-16.2/bin/g++"
+      }
+    },
+    {
+      "name": "gcc-linux-release",
+      "displayName": "GCC 16.2（Linux 源码安装）——Release 档",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-release-linux",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "TRUE",
+        "CMAKE_CXX_COMPILER": "$env{HOME}/.local/gcc-16.2/bin/g++",
+        "CBOOT_BUILD_TYPE": "Release"
+      }
     }
   ],
   "buildPresets": [
@@ -36,12 +57,25 @@
     {
       "name": "gcc-release",
       "configurePreset": "gcc-release"
+    },
+    {
+      "name": "gcc-linux",
+      "configurePreset": "gcc-linux"
+    },
+    {
+      "name": "gcc-linux-release",
+      "configurePreset": "gcc-linux-release"
     }
   ],
   "testPresets": [
     {
       "name": "gcc",
       "configurePreset": "gcc",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "gcc-linux",
+      "configurePreset": "gcc-linux",
       "output": { "outputOnFailure": true }
     }
   ]

@@ -1,20 +1,7 @@
-// cboot.web 服务器回环冒烟测试（winsock 客户端 → 嵌入式 server）
+// cboot.web 服务器回环冒烟测试（跨平台 socket 客户端 → 嵌入式 server）
 // 验证：临时端口 / GET+POST / 响应头 / 405+Allow / 413 / 并发 / keep-alive /
 //       pipelining / Connection: close / 优雅停机
-// GCC16 模块边界守卫（kwik-ui 同款）：winsock 文本链与 import std 的同名
-// 声明冲突——C 头直取纯 C 版本 + intrin guard
-#define _GLIBCXX_INCLUDE_NEXT_C_HEADERS 1
-#define _MM_MALLOC_H_INCLUDED
-#define _X86INTRIN_H_INCLUDED
-#define _IMMINTRIN_H_INCLUDED
-#define _XMMINTRIN_H_INCLUDED
-#define _EMMINTRIN_H_INCLUDED
-#define _MMINTRIN_H_INCLUDED
-#define _PMMINTRIN_H_INCLUDED
-#define _CPUID_H_INCLUDED
-
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "test_socket.h"
 
 import cboot.json;
 import cboot.web.http;
@@ -50,9 +37,7 @@ struct UserApi {
 
 SOCKET connect_to(unsigned short port) {
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    DWORD tmo = 8000;
-    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&tmo), sizeof tmo);
+    test_socket::set_recv_timeout(s, 8000);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -117,12 +102,20 @@ std::string one_shot(unsigned short port, std::string_view req) {
 }
 
 #ifndef CBOOT_TEST_IO
-#define CBOOT_TEST_IO 0        // 0 = threads 后端；1 = iocp 后端（构建时注入）
+#define CBOOT_TEST_IO 0        // 0 = threads 后端；1 = 平台引擎后端（构建时注入）
+#endif
+
+// 引擎后端按平台映射（target 命名与 test/CMakeLists 的 _iocp/_epoll 变体一致）
+constexpr server_io kEngineIo =
+#if defined(_WIN32)
+    server_io::iocp;
+#else
+    server_io::epoll;
 #endif
 
 int main() {
     // ── 临时端口（0 = 系统分配）+ 4 工作线程；后端由构建选项决定 ──
-    server srv(0, 4, CBOOT_TEST_IO ? server_io::iocp : server_io::threads);
+    server srv(0, 4, CBOOT_TEST_IO ? kEngineIo : server_io::threads);
     UserApi api;
     srv.mount(api);
     std::jthread t([&] { (void)srv.run(); });

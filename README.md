@@ -65,8 +65,8 @@
 
 | 项 | 值 |
 |---|---|
-| 操作系统 | Windows 10/11（IOCP）；Linux（epoll，待 CI 验证） |
-| 编译器 | GCC 16.2.0（niXman x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1，`-freflection`） |
+| 操作系统 | Windows 10/11（IOCP）；Linux（epoll，GCC 16.2 源码安装 + Ubuntu 26.04 实测验证，环境搭建见 docs/Linux环境搭建.md） |
+| 编译器 | GCC 16.2.0（Windows：niXman x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1；Linux：源码安装 `~/.local/gcc-16.2`），`-freflection` |
 | 构建系统 | CMake 4.3.2 + Ninja |
 | 语言标准 | C++26 + C++20 命名模块 + `import std` |
 | 反射能力 | P2996R13 / P3394R4 / P1306（GCC 16 实测） |
@@ -192,6 +192,17 @@ cmake --build --preset gcc
 
 cmake --preset gcc-release          # Release 树 → build-release/
 cmake --build --preset gcc-release
+```
+
+Linux（GCC 16.2 源码安装到 `~/.local/gcc-16.2`，环境搭建见
+[docs/Linux环境搭建.md](docs/Linux环境搭建.md)）：
+
+```bash
+cmake --preset gcc-linux            # Debug 树 → build-linux-gcc162/
+cmake --build --preset gcc-linux
+
+cmake --preset gcc-linux-release    # Release 树 → build-release-linux/
+cmake --build --preset gcc-linux-release
 ```
 
 ## 4.2 测试

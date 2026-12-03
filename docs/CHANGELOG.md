@@ -1,5 +1,47 @@
 # 更新日志
 
+# 0.2.1 — 2026-12-04
+
+### 新增（Linux 平台运行级验证）
+- Linux（Ubuntu 26.04 + GCC 16.2 源码安装 + CMake 4.3.2）全量构建/测试通过：
+  Debug/Release 双树 ctest 40/40——**epoll 后端 5 项运行级用例首次真跑**
+  （`web_server`/`backpressure`/`handler_timeout`/`drain`/`offload` 的
+  `_epoll` 变体；此前仅桩头语法级编译验证）。线程后端、协程、DI、JSON、
+  配置、AOP、认证、日志等其余 35 项与 Windows 结果一致。
+- 测试跨平台 socket 兼容层 `test/web/test_socket.h`：winsock 守卫宏 +
+  `SOCKET/INVALID_SOCKET/closesocket` 在 POSIX 映射为 `int/-1/close`；
+  读超时按平台封装（Windows DWORD 毫秒 / POSIX timeval）；POSIX 忽略
+  SIGPIPE、Windows 静态 WSAStartup。web 5 个回环用例与 bench 改用该头，
+  引擎后端按平台映射（`kEngineIo`：Win=iocp / Linux=epoll），变体
+  target/test 名随平台后缀区分（`CBOOT_ENGINE_SUFFIX`）。
+- `backend_select_smoke` 双平台化：Linux 侧补 iocp 反向用例（选择未编译
+  后端须明确报错 `unknown io backend`，与 Windows 侧 epoll 报错对称）。
+- `config_smoke` 环境变量写入按平台分支（`_putenv_s` / `setenv`）。
+
+### 变更（内部，外部行为与配置不变）
+- web threads 后端 POSIX 实现（`src/server.cpp`）：socket 超时按平台封装
+  （`set_socket_timeout`：SO_RCVTIMEO/SO_SNDTIMEO 的 DWORD/timeval 分支）；
+  `select` nfds 取 `ls+1`（POSIX 语义，winsock 忽略，两平台同写）；
+  发送统一 `MSG_NOSIGNAL`（POSIX；对已关闭对端写退化为 EPIPE 而非杀进程）；
+  新增平台缝 `net_shutdown_send`（SD_SEND / SHUT_WR 半关闭）。
+  `server.cppm` 全局片段在 POSIX 侧补 `SOCKET/SD_*` 口径（GMF 不跨单元共享，
+  impl 单元同款重复声明）。
+- IOCP 后端（`src/iocp.cpp`)在非 Windows 编译为空实现单元（`#if _WIN32`
+  包住全部实体；`backend_for` 仅 Windows 分支引用 iocp 符号，无未定义引用）。
+- ORM 方言访问器返回类型显式限定为 `orm::dialect`（`DataSource::dialect` /
+  `session::dialect` / `EntityManager::dialect`）：类内先用类型后声明同名
+  成员触发 GCC16 `-Wchanges-meaning`（permerror，两平台同为错误），
+  限定名绕开成员查找歧义，签名语义不变。
+- 构建口径：`-static`（完整静态运行时）限定 Windows——Linux 侧静态 glibc
+  与 libpq/OpenSSL/MySQL 动态库冲突；POSIX 改 `-static-libstdc++
+  -static-libgcc`（单目录分发、免 LD_LIBRARY_PATH），`--allow-multiple-definition`
+  与 `stdc++exp` 两平台保持。CMakePresets 新增 `gcc-linux` /
+  `gcc-linux-release`（编译器路径 `$env{HOME}/.local/gcc-16.2`）。
+- 验证（Linux Debug/Release）：负面用例 16/16 全部按预期编译失败；
+  Release 安装 SDK + `examples/standalone` 外部消费（`find_package(cboot)`）
+  构建、`/health` 200、访问日志、SIGTERM 优雅停机（watcher → stop →
+  PreDestroy 逆序）实测 code=0 退出、端口释放。
+
 # 0.2.0 — 2026-12-03
 
 ### 新增（执行模型：handler offload）

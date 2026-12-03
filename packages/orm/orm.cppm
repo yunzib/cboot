@@ -163,8 +163,8 @@ public:
     session(session&&) noexcept = default;
     session& operator=(session&&) noexcept = delete;
 
-    /** @brief 当前事务方言 */
-    const dialect& dialect() const { return *dialect_; }
+    /** @brief 当前事务方言（返回类型显式限定：成员名与类型同名，GCC16 两平台均要求） */
+    const orm::dialect& dialect() const { return *dialect_; }
 
     /** @brief 提交；已结束则抛错 */
     void commit() {
@@ -285,8 +285,9 @@ public:
     /** @brief 绑定数据源；EntityManager 不拥有连接池 */
     explicit EntityManager(DataSource& ds) : ds_(ds) {}
 
-    /** @brief 当前数据源的 SQL 方言；DSL builder 用于渲染 SQL */
-    const dialect& dialect() const { return ds_.dialect(); }
+    /** @brief 当前数据源的 SQL 方言；DSL builder 用于渲染 SQL
+     *  （返回类型显式限定：成员名与类型同名，GCC16 两平台均要求） */
+    const orm::dialect& dialect() const { return ds_.dialect(); }
 
     /**
      * @brief 在单连接事务中执行 callback

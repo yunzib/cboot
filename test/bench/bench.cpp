@@ -1,19 +1,7 @@
 // cboot 本地基准：keep-alive vs 每请求建连（loopback）
-// 用法：cboot_bench [threads] [requests_per_thread]
+// 用法：cboot_bench [threads] [requests_per_thread] [iocp|epoll] [conn_scale]
 // 服务端 8 工作线程；客户端每线程一条连接顺序发请求（keep-alive 模式）
-// GCC16 模块边界守卫
-#define _GLIBCXX_INCLUDE_NEXT_C_HEADERS 1
-#define _MM_MALLOC_H_INCLUDED
-#define _X86INTRIN_H_INCLUDED
-#define _IMMINTRIN_H_INCLUDED
-#define _XMMINTRIN_H_INCLUDED
-#define _EMMINTRIN_H_INCLUDED
-#define _MMINTRIN_H_INCLUDED
-#define _PMMINTRIN_H_INCLUDED
-#define _CPUID_H_INCLUDED
-
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "../web/test_socket.h"
 
 #include <cstdio>
 import cboot.json;
@@ -22,6 +10,15 @@ import cboot.web.routing;
 import cboot.web.session;
 import cboot.web.server;
 import std;
+
+// 引擎后端按平台映射（命令行第三个参数对应本机可用的引擎后端）
+#if defined(_WIN32)
+constexpr server_io kEngineIo = server_io::iocp;
+constexpr std::string_view kEngineName = "iocp";
+#else
+constexpr server_io kEngineIo = server_io::epoll;
+constexpr std::string_view kEngineName = "epoll";
+#endif
 
 struct BenchJson {
     std::string message;
@@ -38,16 +35,14 @@ struct BenchApi {
 
 SOCKET connect_to(unsigned short port) {
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    DWORD tmo = 5000;
-    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&tmo), sizeof tmo);
+    test_socket::set_recv_timeout(s, 5000);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
         std::fprintf(stderr, "[bench] connect %u failed: %d\n", unsigned(port),
-                     int(::WSAGetLastError()));
+                     test_socket::last_error());
         ::closesocket(s);
         return INVALID_SOCKET;
     }
@@ -288,7 +283,8 @@ int main(int argc, char** argv) {
     //        [--workers N] [--client PORT]     ← --client：只做客户端，压外部服务
     const int threads = argc > 1 ? std::atoi(argv[1]) : 8;
     const int per_thread = argc > 2 ? std::atoi(argv[2]) : 20000;
-    const bool use_iocp = argc > 3 && std::string_view(argv[3]) == "iocp";
+    const bool use_engine = argc > 3 && (std::string_view(argv[3]) == "iocp"
+                                        || std::string_view(argv[3]) == "epoll");
     const int conn_scale = argc > 4 ? std::atoi(argv[4]) : 0;
     std::size_t workers = 8;
     int pipeline = 1;
@@ -393,13 +389,13 @@ int main(int argc, char** argv) {
         server_config sc;
         sc.port = serve_port;
         sc.workers = workers;
-        sc.io = use_iocp ? server_io::iocp : server_io::threads;
+        sc.io = use_engine ? kEngineIo : server_io::threads;
         if (std::getenv("CBOOT_BENCH_INLINE") != nullptr) sc.offload_workers = 0;
         server srv(sc);
         BenchApi api;
         srv.mount(api);
         std::println("serve mode: port={} backend={} workers={} offload={}",
-                     serve_port, use_iocp ? "iocp" : "threads", workers,
+                     serve_port, use_engine ? kEngineName : "threads", workers,
                      sc.offload_workers == 0 ? "inline" : "on");
         std::fflush(nullptr);
         return srv.run();
@@ -407,9 +403,8 @@ int main(int argc, char** argv) {
 
     // ── 客户端模式：对已存在的服务（Java/其他）跑同一负载 ──
     if (client_port != 0) {
-        // 客户端模式不构造 server → 需自行 WSAStartup（否则 WSAENOTINITIALISED）
-        WSADATA wsa;
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 101;
+        // 无需显式 WSAStartup：test_socket.h 的静态初始化已在 main 前完成
+        // （Windows winsock / POSIX SIGPIPE 忽略）
         std::println("client mode: port={} connections={} per_conn={} pipeline={}",
                      client_port, threads, per_thread, pipeline);
 
@@ -441,7 +436,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    server srv(0, workers, use_iocp ? server_io::iocp : server_io::threads);
+    server srv(0, workers, use_engine ? kEngineIo : server_io::threads);
     BenchApi api;
     srv.mount(api);
     std::jthread t([&] { (void)srv.run(); });
@@ -451,7 +446,7 @@ int main(int argc, char** argv) {
     if (port == 0) { srv.stop(); return 100; }
 
     std::println("cboot bench: port={} backend={} threads={} per_thread={}", port,
-                 use_iocp ? "iocp" : "threads", threads, per_thread);
+                 use_engine ? kEngineName : "threads", threads, per_thread);
 
     // 连接规模先跑（fresh 状态；close 模式会耗尽客户端临时端口产生 TIME_WAIT）
     if (conn_scale > 0) {

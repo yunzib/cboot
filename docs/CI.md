@@ -82,3 +82,41 @@ cmake --preset gcc-release
 cmake --build build-release
 ctest --test-dir build-release --output-on-failure
 ```
+
+## 6. Linux 本地等价命令（Ubuntu 26.04 实测）
+
+环境搭建（系统依赖、CMake 4.3.2、**GCC 16.2 源码安装**——apt 的 `g++-16`
+是 16.0.1 trunk 快照不可用、运行时 `LD_LIBRARY_PATH` 口径）见
+[Linux环境搭建.md](Linux环境搭建.md)，此处只记构建/测试命令。
+
+构建与测试（preset 已固化编译器路径）：
+
+```bash
+cmake --preset gcc-linux
+cmake --build --preset gcc-linux
+ctest --preset gcc-linux                    # 引擎后端变体跑 epoll
+cmake --preset gcc-linux-release
+cmake --build --preset gcc-linux-release
+ctest --test-dir build-release-linux --output-on-failure
+```
+
+负面用例（预期编译失败）逐 target 验证：
+
+```bash
+cmake -S . -B build-neg-linux -DCMAKE_BUILD_TYPE=Debug \
+    -DCMAKE_CXX_COMPILER="$HOME/.local/gcc-16.2/bin/g++" \
+    -DCBOOT_BUILD_NEGATIVE_TESTS=ON
+for t in neg_cycle neg_missing_dep ...; do   # 全部 16 个 target
+    cmake --build build-neg-linux --target cboot_$t && echo "UNEXPECTED PASS"
+done
+```
+
+2026-12-04 实测门禁：Debug/Release 双树 ctest 40/40（未启用 DB/OpenSSL），
+epoll 后端 5 项运行级用例（协议/背压/超时/排空/offload）全过；
+负面 16/16 全部按预期编译失败；`find_package(cboot)` 安装 SDK +
+examples/standalone 外部消费构建运行正常，SIGTERM 优雅停机
+（watcher → stop → PreDestroy）实测 code=0。
+
+引擎后端变体命名随平台：Windows `web_server_iocp_smoke` 等 `_iocp` 后缀，
+Linux 对应为 `_epoll` 后缀（同一份用例源码，`CBOOT_TEST_IO=1` 切换）。
+

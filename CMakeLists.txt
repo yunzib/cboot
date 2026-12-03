@@ -55,22 +55,30 @@ add_library(cboot_runtime INTERFACE)
 add_library(cboot::runtime ALIAS cboot_runtime)
 set_target_properties(cboot_runtime PROPERTIES EXPORT_NAME runtime)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    add_link_options(
-        # 运行时静态链接：单 exe 分发（libstdc++/libgcc/libwinpthread 全内嵌）
-        -static
-        # 模块接口 inline 函数局部静态在 BMI 消费者 obj 中重复实例化为强符号 → 多定义；
-        # 同一实体语义安全，先放行保 spike（根因跟踪同 kwik-ui）
-        -Wl,--allow-multiple-definition
-    )
+    if(WIN32)
+        # MinGW：运行时静态链接：单 exe 分发（libstdc++/libgcc/libwinpthread 全内嵌）
+        # -static 仅 Windows 可用——Linux 上它会把 glibc/系统库全部静态化，
+        # 而 libpq/OpenSSL/MySQL 只有动态库，链接会直接失败（kwik-ui 同坑）
+        set(CBOOT_RUNTIME_LINK_OPTIONS
+            -static
+            # 模块接口 inline 函数局部静态在 BMI 消费者 obj 中重复实例化为强符号 → 多定义；
+            # 同一实体语义安全，先放行保 spike（根因跟踪同 kwik-ui）
+            -Wl,--allow-multiple-definition)
+    else()
+        # POSIX：只静态 libstdc++/libgcc（单目录分发、二进制免 LD_LIBRARY_PATH），
+        # 系统库维持动态链接
+        set(CBOOT_RUNTIME_LINK_OPTIONS
+            -static-libstdc++
+            -static-libgcc
+            -Wl,--allow-multiple-definition)
+    endif()
+    add_link_options(${CBOOT_RUNTIME_LINK_OPTIONS})
     # std::print 运行时自 GCC15 拆入 libstdc++exp.a，g++ 默认不链；
     # link_libraries 使其位于链接行对象/库区之后（归档按需拉入的顺序要求）
     link_libraries(stdc++exp)
 
-    # 外部消费方（find_package）同样需要这三项——经接口目标传递
-    target_link_options(cboot_runtime INTERFACE
-        -static
-        -Wl,--allow-multiple-definition
-    )
+    # 外部消费方（find_package）同样需要这些项——经接口目标传递
+    target_link_options(cboot_runtime INTERFACE ${CBOOT_RUNTIME_LINK_OPTIONS})
     target_link_libraries(cboot_runtime INTERFACE stdc++exp)
 endif()
 

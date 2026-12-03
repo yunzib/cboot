@@ -9,3 +9,8 @@ build-debug/
 build-rwdi/
 .vscode/cache/
 .workbuddy
+# Linux（GCC 16.2 源码安装）构建树：Debug / Release / 负面用例 / 外部消费示例
+build-linux-gcc162/
+build-release-linux/
+build-neg-linux/
+build-example-linux/

@@ -16,9 +16,16 @@ module;
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#else    // POSIX 头集随平台迁移启用（threads 后端整体移植时一并收口）
+#else    // POSIX：线程后端为阻塞 recv + 每连接线程，头集只需 socket/inet
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <unistd.h>
+
+// 与接口单元全局片段同口径（GMF 不跨单元共享）：句柄 = fd，无效 = -1
+using SOCKET = int;
+inline constexpr SOCKET INVALID_SOCKET = -1;
+constexpr int SD_SEND = SHUT_WR;
+constexpr int SD_BOTH = SHUT_RDWR;
 #endif
 
 module cboot.web.server;
@@ -32,13 +39,39 @@ import cboot.web.session;      // 传输无关会话（IOCP 后端共用）
 namespace {
 
 constexpr std::size_t max_workers = 16;
-constexpr DWORD idle_timeout_ms = 15'000;              // keep-alive 空闲上限
+constexpr int idle_timeout_ms = 15'000;               // keep-alive 空闲上限
 constexpr std::size_t request_deadline_ms = 30'000;    // 单请求读入时限（slowloris）
+// POSIX 对已关闭对端写入默认触发 SIGPIPE（进程终止）；MSG_NOSIGNAL 让它
+// 退化为 EPIPE 返回值，与 winsock 的 send 语义一致
+#if defined(_WIN32)
+constexpr int kSendFlags = 0;
+#else
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
+/**
+ * @brief 设置 socket 超时（毫秒）
+ *
+ * Windows 的 SO_RCVTIMEO/SO_SNDTIMEO 取 DWORD 毫秒；POSIX 取 timeval。
+ * 不封装就直接传整数会被内核按 timeval 解读（超时值错乱）。
+ */
+void set_socket_timeout(SOCKET s, int optname, std::size_t ms) {
+#if defined(_WIN32)
+    DWORD v = static_cast<DWORD>(ms);
+    ::setsockopt(s, SOL_SOCKET, optname,
+                 reinterpret_cast<const char*>(&v), sizeof v);
+#else
+    timeval tv{static_cast<time_t>(ms / 1000),
+               static_cast<suseconds_t>((ms % 1000) * 1000)};
+    ::setsockopt(s, SOL_SOCKET, optname, &tv, sizeof tv);
+#endif
+}
 
 void send_all(SOCKET s, std::string_view data) {
     std::size_t sent = 0;
     while (sent < data.size()) {
-        int n = ::send(s, data.data() + sent, int(data.size() - sent), 0);
+        const auto n = ::send(s, data.data() + sent,
+                              int(data.size() - sent), kSendFlags);
         if (n <= 0) return;
         sent += std::size_t(n);
     }
@@ -81,7 +114,7 @@ int server::run() {
     if (listen_sock_ == INVALID_SOCKET)
         throw std::runtime_error("cboot.web: socket() failed");
 
-    BOOL reuse = TRUE;
+    int reuse = 1;    // winsock 的 BOOL 也是 int，两平台同写
     ::setsockopt(listen_sock_, SOL_SOCKET, SO_REUSEADDR,
                  reinterpret_cast<const char*>(&reuse), sizeof reuse);
 
@@ -97,7 +130,11 @@ int server::run() {
     // 实际端口（port_=0 时由系统分配）
     {
         sockaddr_in actual{};
+#if defined(_WIN32)
         int len = sizeof actual;
+#else
+        socklen_t len = sizeof actual;
+#endif
         if (::getsockname(listen_sock_, reinterpret_cast<sockaddr*>(&actual), &len) == 0)
             bound_port_ = ntohs(actual.sin_port);
     }
@@ -120,7 +157,8 @@ int server::run() {
         FD_ZERO(&rfds);
         FD_SET(ls, &rfds);
         timeval tv{0, 100'000};    // 100ms
-        int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+        // nfds 在 winsock 中忽略、POSIX 中必须是最大 fd + 1；统一传 ls+1 两平台都对
+        int sel = ::select(int(ls) + 1, &rfds, nullptr, nullptr, &tv);
         if (stopping_.load()) break;
         if (sel <= 0) continue;    // 超时 / 错误 → 回到标志检查
 
@@ -135,9 +173,9 @@ int server::run() {
                 "Content-Length: 24\r\n"
                 "Connection: close\r\n\r\n"
                 "503 service unavailable\n";
-            ::send(c, busy.data(), int(busy.size()), 0);
-            ::shutdown(c, SD_SEND);
-            ::closesocket(c);
+            ::send(c, busy.data(), int(busy.size()), kSendFlags);
+            detail::net_shutdown_send(c);
+            detail::net_close_socket(c);
             continue;
         }
 
@@ -189,11 +227,9 @@ void server::shutdown_workers() {
  *        仅让阻塞中的 recv 尽快返回、由循环顶的 stopping 检查收尾。
  */
 void server::accelerate_idle_workers() {
-    DWORD tmo = 200;
     std::lock_guard lk(socks_mu_);
     for (SOCKET s : live_socks_)
-        ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
-                     reinterpret_cast<const char*>(&tmo), sizeof tmo);
+        set_socket_timeout(s, SO_RCVTIMEO, 200);
 }
 
 void server::handle_client(SOCKET c) {
@@ -218,13 +254,9 @@ void server::handle_client(SOCKET c) {
     } sguard{*this, c};
 
     // 空闲连接上限 15s（keep-alive）——防止连接永久占住 worker
-    DWORD rcv_timeout = idle_timeout_ms;
-    ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&rcv_timeout), sizeof rcv_timeout);
+    set_socket_timeout(c, SO_RCVTIMEO, idle_timeout_ms);
     // 写超时（慢客户端不读 → send 失败 → 断开）
-    DWORD snd_timeout = static_cast<DWORD>(send_timeout_ms_);
-    ::setsockopt(c, SOL_SOCKET, SO_SNDTIMEO,
-                 reinterpret_cast<const char*>(&snd_timeout), sizeof snd_timeout);
+    set_socket_timeout(c, SO_SNDTIMEO, send_timeout_ms_);
 
     http_session session(router_, handler_timeout_ms_);
     std::string out;
@@ -233,12 +265,12 @@ void server::handle_client(SOCKET c) {
 
     while (true) {
         if (stopping_.load()) {    // 停机：空闲/已收尾连接立即关闭（响应已在上一轮发出）
-            ::shutdown(c, SD_SEND);
-            ::closesocket(c);
+            detail::net_shutdown_send(c);
+            detail::net_close_socket(c);
             return;
         }
         const int n = ::recv(c, buf.data(), int(buf.size()), 0);
-        if (n <= 0) { ::closesocket(c); return; }    // 超时/对端关闭/错误
+        if (n <= 0) { detail::net_close_socket(c); return; }    // 超时/对端关闭/错误
 
         const bool close = session.on_bytes({buf.data(), std::size_t(n)}, out,
                                             stopping_.load());
@@ -247,8 +279,8 @@ void server::handle_client(SOCKET c) {
             out.clear();
         }
         if (close) {
-            ::shutdown(c, SD_SEND);    // 半关闭：让对端读完响应
-            ::closesocket(c);
+            detail::net_shutdown_send(c);    // 半关闭：让对端读完响应
+            detail::net_close_socket(c);
             return;
         }
 
@@ -260,7 +292,7 @@ void server::handle_client(SOCKET c) {
                 http_append_response(err, http_make_error(400, "400 request timeout"),
                                      false);
                 send_all(c, err);
-                ::closesocket(c);
+                detail::net_close_socket(c);
                 return;
             }
         } else {
@@ -289,7 +321,7 @@ const backend_ops* backend_for(server_io io) {
     return nullptr;
 }
 
-// 平台启动缝：winsock 生命周期收口在实现单元；POSIX 分支随平台迁移启用
+// 平台启动缝：winsock 生命周期收口在实现单元；POSIX 为显式空操作
 void net_startup() {
 #if defined(_WIN32)
     WSADATA d;
@@ -317,6 +349,14 @@ void net_shutdown_both(SOCKET s) {
     ::shutdown(s, SD_BOTH);
 #else
     ::shutdown(s, SHUT_RDWR);
+#endif
+}
+
+void net_shutdown_send(SOCKET s) {
+#if defined(_WIN32)
+    ::shutdown(s, SD_SEND);
+#else
+    ::shutdown(s, SHUT_WR);    // 半关闭写方向：对端仍能读到已入队响应
 #endif
 }
 

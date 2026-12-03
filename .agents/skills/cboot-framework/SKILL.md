@@ -11,7 +11,9 @@ cboot-framework 把 Spring 的运行时装配搬到编译期：注解在编译�
 
 ## 仓库与工具链
 
-- 主工具链只有 GCC 16.2（niXman MinGW），C++26 + `-freflection` + `import std`；
+- 主工具链只有 GCC 16.2：Windows 为 niXman MinGW，Linux 为源码安装
+  （`$HOME/.local/gcc-16.2`，apt 的 g++-16 是 16.0.1 trunk 快照不可用），
+  C++26 + `-freflection` + `import std`；两平台同为一线，
   Clang/MSVC 没有 P2996 实现，不要为它们加兼容分支。
 - 平铺包结构：`packages/<pkg>/`；接口单元 `packages/<pkg>/*.cppm`
   （`export module`），实现单元 `packages/<pkg>/src/*.cpp`。
@@ -44,13 +46,20 @@ cboot-framework 把 Spring 的运行时装配搬到编译期：注解在编译�
 构建与测试：
 
 ```bash
+# Windows
 cmake --preset gcc && cmake --build --preset gcc && ctest --preset gcc
 cmake --preset gcc-release && cmake --build --preset gcc-release
 ctest --test-dir build-release --output-on-failure
+# Linux
+cmake --preset gcc-linux && cmake --build --preset gcc-linux && ctest --preset gcc-linux
+cmake --preset gcc-linux-release && cmake --build --preset gcc-linux-release
+ctest --test-dir build-release-linux --output-on-failure
 ```
 
-改动框架后 Debug/Release 都要过 32 项 ctest（MySQL + OpenSSL + PostgreSQL 启用时；
-裁剪时相应测试会跳过）；
+改动框架后 Debug/Release 都要过 40 项 ctest（未启用 MySQL/OpenSSL/PostgreSQL
+时；启用后 jwt/postgres/mysql/auth_postgres 集成用例相应增加，环境变量见
+docs/CI.md；裁剪时相应测试会跳过）；引擎后端变体名随平台后缀
+（Windows `_iocp` / Linux `_epoll`）。
 负面用例（`negative_*.cpp`）是预期编译失败，不能“修好”。
 
 外部消费口径：

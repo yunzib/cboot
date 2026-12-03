@@ -3,27 +3,22 @@
 //   2. 在途请求处理中 active_connections() >= 1
 //   3. stop() 后在途请求仍收到完整 200 响应（排空，不被掐断）
 // 构建时注入 CBOOT_TEST_IO=1 切换 IOCP 后端
-// GCC16 模块边界守卫
-#define _GLIBCXX_INCLUDE_NEXT_C_HEADERS 1
-#define _MM_MALLOC_H_INCLUDED
-#define _X86INTRIN_H_INCLUDED
-#define _IMMINTRIN_H_INCLUDED
-#define _XMMINTRIN_H_INCLUDED
-#define _EMMINTRIN_H_INCLUDED
-#define _PMMINTRIN_H_INCLUDED
-#define _MMINTRIN_H_INCLUDED
-#define _PMMINTRIN_H_INCLUDED
-#define _CPUID_H_INCLUDED
-
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "test_socket.h"
 
 import cboot.web.http;
 import cboot.web.server;
 import std;
 
 #ifndef CBOOT_TEST_IO
-#define CBOOT_TEST_IO 0
+#define CBOOT_TEST_IO 0        // 0 = threads 后端；1 = 平台引擎后端（构建时注入）
+#endif
+
+// 引擎后端按平台映射（target 命名与 test/CMakeLists 的 _iocp/_epoll 变体一致）
+constexpr server_io kEngineIo =
+#if defined(_WIN32)
+    server_io::iocp;
+#else
+    server_io::epoll;
 #endif
 
 struct SlowApi {
@@ -38,9 +33,7 @@ struct SlowApi {
 
 SOCKET connect_to(unsigned short port) {
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    DWORD tmo = 5000;
-    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&tmo), sizeof tmo);
+    test_socket::set_recv_timeout(s, 5000);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -54,7 +47,7 @@ SOCKET connect_to(unsigned short port) {
 
 int main() {
     server_config cfg{.port = 0, .workers = 2};
-    cfg.io = CBOOT_TEST_IO ? server_io::iocp : server_io::threads;
+    cfg.io = CBOOT_TEST_IO ? kEngineIo : server_io::threads;
     cfg.shutdown_grace_ms = 5'000;    // 排空宽限 5s（覆盖慢请求 300ms 绰绰有余）
 
     server srv(cfg);

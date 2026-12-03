@@ -64,7 +64,11 @@ int main() {
     if (db.timeouts.size() != 3 || db.timeouts[2] != 300) return 3;
 
     // ── 2. 环境变量占位符（覆盖默认值）──
+#if defined(_WIN32)
     _putenv_s("CBT_HOST", "db.prod.internal");
+#else
+    setenv("CBT_HOST", "db.prod.internal", 1);
+#endif
     Db db2 = config::bind<Db>(props, "db");
     if (db2.host != "db.prod.internal") return 4;
 

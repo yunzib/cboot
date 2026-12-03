@@ -9,9 +9,11 @@
 //   - 生命周期：每 op 持 inflight 计数；关闭后 inflight==0 才释放
 //
 // 协议层复用 cboot.web.session（与线程后端共享）。
-// GMF：winsock2/mswsock（AcceptEx）与守卫宏本单元自带
+// GMF：winsock2/mswsock（AcceptEx）与守卫宏本单元自带。
+// 非 Windows 平台编译为空实现单元（见下方 #if）。
 module;
 
+#if defined(_WIN32)
 #define _GLIBCXX_INCLUDE_NEXT_C_HEADERS 1
 #define _MM_MALLOC_H_INCLUDED
 #define _X86INTRIN_H_INCLUDED
@@ -27,6 +29,7 @@ module;
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
+#endif
 
 module cboot.web.server;
 
@@ -37,6 +40,9 @@ import cboot.web.routing;
 import cboot.web.session;
 
 namespace detail {
+
+#if defined(_WIN32)
+
 namespace {
 
 constexpr std::size_t kReadBufSize = 8192;
@@ -551,5 +557,7 @@ void iocp_destroy(void* p) {
     if (e.iocp) ::CloseHandle(e.iocp);
     delete &e;
 }
+
+#endif  // _WIN32
 
 } // namespace detail
