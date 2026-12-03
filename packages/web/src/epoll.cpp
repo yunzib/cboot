@@ -70,15 +70,29 @@ struct engine {
     int wake_fd = -1;             // eventfd：停机唤醒
     const router* routes = nullptr;
     std::atomic<bool>* stopping = nullptr;
+    backend_stats stats;                    // 连接计数回填（观测）
+    std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限（0 = 立即关闭）
+    std::chrono::steady_clock::time_point stop_time{};   // stop 时刻（排空计时锚点）
     std::size_t max_conns = 0;      // 0 = 不限
     std::size_t handler_timeout_ms = 0;
     std::size_t send_timeout_ms = 30'000;
     std::unordered_map<int, std::unique_ptr<conn>> conns;   // key = fd
 };
 
+/** @brief 停机排空判定：stopping 后在途连接清零或宽限期到 */
+bool drain_finished(const engine& e) {
+    if (!e.stopping->load()) return false;
+    if (e.shutdown_grace_ms == 0) return true;              // 0 = 立即关闭
+    if (e.stop_time == std::chrono::steady_clock::time_point{}) return false;
+    if (e.stats.active_conns && e.stats.active_conns->load() == 0) return true;
+    return std::chrono::steady_clock::now() - e.stop_time
+           >= std::chrono::milliseconds(e.shutdown_grace_ms);
+}
+
 void close_conn(engine& e, conn& c) {
     if (c.closing) return;
     c.closing = true;
+    if (c.fd >= 0 && e.stats.active_conns) e.stats.active_conns->fetch_sub(1);  // 对称递减
     ::epoll_ctl(e.epfd, EPOLL_CTL_DEL, c.fd, nullptr);
     ::close(c.fd);
     c.fd = -1;
@@ -166,14 +180,28 @@ void on_accept(engine& e) {
             continue;
         }
         e.conns.emplace(fd, std::move(c));
+        if (e.stats.active_conns) e.stats.active_conns->fetch_add(1);
+        if (e.stats.accepted_conns) e.stats.accepted_conns->fetch_add(1);
     }
 }
 
 void sweep(engine& e) {
     const auto now = std::chrono::steady_clock::now();
+    const bool stopping = e.stopping->load();
     for (auto it = e.conns.begin(); it != e.conns.end();) {
         conn& c = *it->second;
         if (c.closing) { it = e.conns.erase(it); continue; }
+        if (stopping) {
+            // 停机排空：无在途请求的连接（空闲 keep-alive）立即关闭；
+            // 有在途请求的保留，处理完由会话路径关闭
+            if (c.pending.empty() && !c.want_write && !c.session.pending()) {
+                close_conn(e, c);
+                it = e.conns.erase(it);
+                continue;
+            }
+            ++it;
+            continue;
+        }
         if (now - c.last_active > kIdleTimeout
             || (c.session.pending() && now - c.request_start > kRequestDeadline)
             || (c.want_write && now - c.write_started
@@ -210,16 +238,16 @@ int create_listen(unsigned short port, unsigned short& bound) {
 
 } // namespace
 
-backend_handle epoll_create(router& r, unsigned short port, std::size_t workers,
-                            std::size_t max_conns, std::size_t handler_timeout_ms) {
-    (void)workers;    // 单线程 reactor（多 reactor 需 SO_REUSEPORT 分片，后续项）
+backend_handle epoll_create(router& r, const backend_start& start) {
     auto e = std::make_unique<engine>();
     e->routes = &r;
-    e->max_conns = max_conns;
-    e->handler_timeout_ms = handler_timeout_ms;
+    e->max_conns = start.max_conns;
+    e->handler_timeout_ms = start.handler_timeout_ms;
+    e->shutdown_grace_ms = start.shutdown_grace_ms;
+    e->stats = start.stats;
 
     unsigned short bound = 0;
-    e->listen_fd = create_listen(port, bound);
+    e->listen_fd = create_listen(start.port, bound);
     if (e->listen_fd < 0) return {};
 
     e->epfd = ::epoll_create1(EPOLL_CLOEXEC);
@@ -251,10 +279,11 @@ int epoll_run(backend_handle h, std::atomic<bool>& stopping) {
     auto last_sweep = std::chrono::steady_clock::now();
     epoll_event events[kMaxEvents];
 
-    while (!stopping.load()) {
+    // 停机排空：stopping 后不立即退出——继续驱动事件循环直到
+    // 在途连接清零或宽限期到（空闲连接由 sweep 关闭）
+    while (!drain_finished(e)) {
         const int n = ::epoll_wait(e.epfd, events, kMaxEvents, 200);
-        if (stopping.load()) break;
-        for (int i = 0; i < n; ++i) {
+        for (int i = 0; i < n && !drain_finished(e); ++i) {
             const int fd = events[i].data.fd;
             const std::uint32_t evs = events[i].events;
             if (fd == e.listen_fd) { on_accept(e); continue; }
@@ -291,6 +320,8 @@ int epoll_run(backend_handle h, std::atomic<bool>& stopping) {
 
 void epoll_stop(void* p) {
     engine& e = *static_cast<engine*>(p);
+    if (e.stop_time == std::chrono::steady_clock::time_point{})
+        e.stop_time = std::chrono::steady_clock::now();   // 排空宽限计时锚点（幂等）
     if (e.wake_fd >= 0) {
         std::uint64_t one = 1;
         (void)::write(e.wake_fd, &one, sizeof one);
@@ -309,8 +340,7 @@ void epoll_destroy(void* p) {
 
 #else  // 非 Linux：空实现（server::run() 明确报错）
 
-backend_handle epoll_create(router&, unsigned short, std::size_t, std::size_t,
-                            std::size_t) { return {}; }
+backend_handle epoll_create(router&, const backend_start&) { return {}; }
 int epoll_run(backend_handle, std::atomic<bool>&) { return 1; }
 void epoll_stop(void*) {}
 void epoll_destroy(void*) {}

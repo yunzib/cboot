@@ -146,6 +146,16 @@ target_compile_definitions(cboot_handler_timeout_iocp_smoke PRIVATE CBOOT_TEST_I
 target_link_libraries(cboot_handler_timeout_iocp_smoke PRIVATE cboot_web)
 add_test(NAME handler_timeout_iocp_smoke COMMAND cboot_handler_timeout_iocp_smoke)
 
+# 停机排空 + 连接观测：线程 / IOCP 双后端
+add_executable(cboot_drain_smoke web/drain_smoke.cpp)
+target_link_libraries(cboot_drain_smoke PRIVATE cboot_web)
+add_test(NAME drain_smoke COMMAND cboot_drain_smoke)
+
+add_executable(cboot_drain_iocp_smoke web/drain_smoke.cpp)
+target_compile_definitions(cboot_drain_iocp_smoke PRIVATE CBOOT_TEST_IO=1)
+target_link_libraries(cboot_drain_iocp_smoke PRIVATE cboot_web)
+add_test(NAME drain_iocp_smoke COMMAND cboot_drain_iocp_smoke)
+
 # ── bench：非 ctest 用例，手动运行 ──────────────────────────────────────
 add_executable(cboot_bench bench/bench.cpp)
 target_link_libraries(cboot_bench PRIVATE cboot_web)
@@ -214,4 +224,5 @@ set_tests_properties(
     metrics_smoke ratelimit_smoke
     backpressure_smoke backpressure_iocp_smoke
     handler_timeout_smoke handler_timeout_iocp_smoke
+    drain_smoke drain_iocp_smoke
     PROPERTIES TIMEOUT 30)

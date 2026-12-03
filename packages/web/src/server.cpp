@@ -51,8 +51,14 @@ int server::run() {
         const detail::backend_ops* ops = detail::backend_for(io_);
         if (!ops)
             throw std::runtime_error("cboot.web: unknown io backend");
-        detail::backend_handle h = ops->create(router_, port_, worker_count_,
-                                               max_conns_, handler_timeout_ms_);
+        detail::backend_start start;
+        start.port = port_;
+        start.workers = worker_count_;
+        start.max_conns = max_conns_;
+        start.handler_timeout_ms = handler_timeout_ms_;
+        start.shutdown_grace_ms = shutdown_grace_ms_;
+        start.stats = {&active_conns_, &accepted_conns_};
+        detail::backend_handle h = ops->create(router_, start);
         if (!h.engine) {
             if (io_ == server_io::epoll)
                 throw std::runtime_error(
@@ -130,6 +136,7 @@ int server::run() {
         }
 
         active_conns_.fetch_add(1);
+        accepted_conns_.fetch_add(1);
         {
             std::lock_guard lk(pool_mu_);
             pool_conns_.push_back(c);
@@ -170,12 +177,39 @@ void server::shutdown_workers() {
     pool_.clear();
 }
 
+/**
+ * @brief 停机提速（线程后端）：把空闲 keep-alive 连接的 recv 等待
+ *        从 15s 缩到 200ms——不 shutdown 在途连接（响应照常发送），
+ *        仅让阻塞中的 recv 尽快返回、由循环顶的 stopping 检查收尾。
+ */
+void server::accelerate_idle_workers() {
+    DWORD tmo = 200;
+    std::lock_guard lk(socks_mu_);
+    for (SOCKET s : live_socks_)
+        ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<const char*>(&tmo), sizeof tmo);
+}
+
 void server::handle_client(SOCKET c) {
     // 背压计数：连接从 accept 计入，处理结束（任意返回路径）递减
     struct active_guard {
         std::atomic<std::size_t>& n;
         ~active_guard() { n.fetch_sub(1); }
     } guard{active_conns_};
+
+    // 活跃连接登记：stop() 借此缩短空闲 recv 等待（不 shutdown 在途连接）
+    {
+        std::lock_guard lk(socks_mu_);
+        live_socks_.insert(c);
+    }
+    struct socks_guard {
+        server& s;
+        SOCKET sock;
+        ~socks_guard() {
+            std::lock_guard lk(s.socks_mu_);
+            s.live_socks_.erase(sock);
+        }
+    } sguard{*this, c};
 
     // 空闲连接上限 15s（keep-alive）——防止连接永久占住 worker
     DWORD rcv_timeout = idle_timeout_ms;
@@ -192,6 +226,11 @@ void server::handle_client(SOCKET c) {
     auto request_start = std::chrono::steady_clock::now();
 
     while (true) {
+        if (stopping_.load()) {    // 停机：空闲/已收尾连接立即关闭（响应已在上一轮发出）
+            ::shutdown(c, SD_SEND);
+            ::closesocket(c);
+            return;
+        }
         const int n = ::recv(c, buf.data(), int(buf.size()), 0);
         if (n <= 0) { ::closesocket(c); return; }    // 超时/对端关闭/错误
 
@@ -232,13 +271,13 @@ namespace detail {
 const backend_ops* backend_for(server_io io) {
 #if defined(_WIN32)
     static const backend_ops iocp_ops{
-        &iocp_create, &iocp_run, &iocp_stop, &iocp_destroy, backend_stats{},
+        &iocp_create, &iocp_run, &iocp_stop, &iocp_destroy,
     };
     if (io == server_io::iocp) return &iocp_ops;
 #endif
     // epoll：Linux 真实现 / 非 Linux 空实现（create 返回空句柄 → run() 明确报错）
     static const backend_ops epoll_ops{
-        &epoll_create, &epoll_run, &epoll_stop, &epoll_destroy, backend_stats{},
+        &epoll_create, &epoll_run, &epoll_stop, &epoll_destroy,
     };
     if (io == server_io::epoll) return &epoll_ops;
     return nullptr;

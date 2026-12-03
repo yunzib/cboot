@@ -44,31 +44,36 @@ namespace detail {
         unsigned short port = 0;
     };
 
-    /** @brief 观测缝（预留）：默认空 → 未接观测；连接数/在途请求指标接入点 */
+    /** @brief 观测缝：server 持有的原子计数，引擎经 backend_start 注入回填 */
     struct backend_stats {
-        std::atomic<std::size_t>* active_conns = nullptr;    // 在途连接
-        std::atomic<std::size_t>* accepted_conns = nullptr;  // 累计接受
+        std::atomic<std::size_t>* active_conns = nullptr;    // 未关闭连接数
+        std::atomic<std::size_t>* accepted_conns = nullptr;  // 累计接受连接数
+    };
+
+    /** @brief 引擎启动参数（聚合：避免位置参数膨胀） */
+    struct backend_start {
+        unsigned short port = 0;
+        std::size_t workers = 0;              // 0 = hardware_concurrency
+        std::size_t max_conns = 0;            // 0 = 不限
+        std::size_t handler_timeout_ms = 0;   // 0 = 不限
+        std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限（0 = 立即关闭）
+        backend_stats stats{};                // 连接计数回填（观测缝）
     };
 
     struct backend_ops {
-        backend_handle (*create)(router& r, unsigned short port,
-                                 std::size_t workers, std::size_t max_conns,
-                                 std::size_t handler_timeout_ms);
+        backend_handle (*create)(router& r, const backend_start& start);
         int  (*run)(backend_handle h, std::atomic<bool>& stopping);
         void (*stop)(void* engine);
         void (*destroy)(void* engine);
-        backend_stats stats{};    // 默认空 → 未接观测
     };
 
     // 引擎实现（src/web/iocp.cpp / src/web/epoll.cpp）
     // epoll 非 Linux 平台为空实现（create 返回空句柄 → run() 明确报错）
-    backend_handle iocp_create(router& r, unsigned short port, std::size_t workers,
-                               std::size_t max_conns, std::size_t handler_timeout_ms);
+    backend_handle iocp_create(router& r, const backend_start& start);
     int  iocp_run(backend_handle h, std::atomic<bool>& stopping);
     void iocp_stop(void* engine);
     void iocp_destroy(void* engine);
-    backend_handle epoll_create(router& r, unsigned short port, std::size_t workers,
-                                std::size_t max_conns, std::size_t handler_timeout_ms);
+    backend_handle epoll_create(router& r, const backend_start& start);
     int  epoll_run(backend_handle h, std::atomic<bool>& stopping);
     void epoll_stop(void* engine);
     void epoll_destroy(void* engine);
@@ -92,6 +97,7 @@ export struct server_config {
     std::size_t max_connections = 0;    // 0 = 不限；超出 → 503 后断开
     std::size_t handler_timeout_ms = 0; // 0 = 不限；handler 超预算 → 504（SLA，不可抢占）
     std::size_t send_timeout_ms = 30'000; // 写超时（慢客户端）→ 断开
+    std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限：等在途请求完成（0 = 立即关闭）
 };
 
 /**
@@ -110,7 +116,8 @@ public:
         : port_(cfg.port), worker_count_(cfg.workers), io_(cfg.io),
           max_conns_(cfg.max_connections),
           handler_timeout_ms_(cfg.handler_timeout_ms),
-          send_timeout_ms_(cfg.send_timeout_ms) {
+          send_timeout_ms_(cfg.send_timeout_ms),
+          shutdown_grace_ms_(cfg.shutdown_grace_ms) {
         detail::net_startup();    // 平台启动缝（Windows: WSAStartup）
         net_started_ = true;
     }
@@ -172,6 +179,10 @@ public:
     /** @brief 实际绑定端口（构造函数传 0 时为系统分配端口） */
     unsigned short port() const { return bound_port_.load(); }
 
+    /// 连接观测（metrics 端点读取；引擎后端经 backend_stats 回填同一原子）
+    std::size_t active_connections() const { return active_conns_.load(); }
+    std::size_t accepted_connections() const { return accepted_conns_.load(); }
+
     /**
      * @brief 停止服务（幂等）——停机序列三后端统一口径
      *
@@ -193,6 +204,7 @@ public:
             detail::net_shutdown_both(s);    // 尽力唤醒阻塞方（非唯一唤醒手段）
             detail::net_close_socket(s);
         }
+        accelerate_idle_workers();           // 空闲 keep-alive 连接收尾提速
         {
             std::lock_guard lk(pool_mu_);
             pool_stop_ = true;
@@ -204,6 +216,7 @@ private:
     void handle_client(SOCKET c);    // 单连接：读请求 → dispatch → 写响应
     void worker_loop();              // 线程池工作循环（实现于 src）
     void shutdown_workers();         // 停池 + join（析构/stop 共用）
+    void accelerate_idle_workers();  // 停机提速：空闲 recv 等待缩短（实现于 src）
 
     router router_;
     unsigned short port_;
@@ -213,7 +226,9 @@ private:
     std::size_t max_conns_ = 0;              // 0 = 不限
     std::size_t handler_timeout_ms_ = 0;
     std::size_t send_timeout_ms_ = 30'000;
-    std::atomic<std::size_t> active_conns_{0}; // 线程后端计数（accept 起 → 处理完止）
+    std::size_t shutdown_grace_ms_ = 30'000; // 停机排空宽限（引擎后端使用）
+    std::atomic<std::size_t> active_conns_{0};   // 未关闭连接数（三后端统一回填）
+    std::atomic<std::size_t> accepted_conns_{0}; // 累计接受连接数
 
     std::atomic<bool> stopping_{false};
     std::atomic<SOCKET> listen_sock_{INVALID_SOCKET};
@@ -226,4 +241,8 @@ private:
     std::deque<SOCKET> pool_conns_;
     std::vector<std::jthread> pool_;
     bool pool_stop_ = false;
+
+    // 线程后端活跃连接登记（stop 时缩短空闲 recv 等待；实现见 handle_client）
+    std::mutex socks_mu_;
+    std::set<SOCKET> live_socks_;
 };

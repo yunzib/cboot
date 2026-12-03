@@ -169,14 +169,16 @@ private:
  * @brief 内建指标端点 — GET /metrics（Prometheus 文本格式 0.0.4）
  *
  * 渲染 metrics::global() 全部系列（web 记录请求指标，ORM 等后续可
- * 自行注册池指标）+ 应用级 gauge（beans / startup_ms / uptime）。
- * k8s/Prometheus 抓取即开即用；无敏感数据（路由模板 + 状态大类）。
- * uptime 锚点是本进程内首次调用，非进程启动精确值（文档已注明）。
+ * 自行注册池指标）+ 应用级 gauge（beans / startup_ms / uptime）+
+ * 连接观测 gauge（active/accepted，经 server 访问器直读——值随连接
+ * 事件变化，不入注册表）。k8s/Prometheus 抓取即开即用；无敏感数据
+ * （路由模板 + 状态大类）。uptime 锚点是本进程内首次调用。
  */
 export template <class Ctx>
 class metrics_endpoint {
 public:
-    explicit metrics_endpoint(Ctx& ctx) : ctx_(ctx) {}
+    explicit metrics_endpoint(Ctx& ctx, const server* srv = nullptr)
+        : ctx_(ctx), srv_(srv) {}
 
     [[=Get{"/metrics"}]]
     Response metrics() {
@@ -191,6 +193,14 @@ public:
         body += "cboot_beans " + std::to_string(ctx_.active_bean_count()) + "\n";
         body += "# TYPE cboot_startup_ms gauge\n";
         body += "cboot_startup_ms " + std::to_string(ctx_.startup_ms()) + "\n";
+        if (srv_) {   // 连接观测（HPA 扩缩容依据）
+            body += "# TYPE cboot_web_connections_active gauge\n";
+            body += "cboot_web_connections_active "
+                    + std::to_string(srv_->active_connections()) + "\n";
+            body += "# TYPE cboot_web_connections_accepted_total counter\n";
+            body += "cboot_web_connections_accepted_total "
+                    + std::to_string(srv_->accepted_connections()) + "\n";
+        }
 
         Response r;
         r.content_type = "text/plain; version=0.0.4; charset=utf-8";
@@ -200,6 +210,7 @@ public:
 
 private:
     Ctx& ctx_;
+    const server* srv_ = nullptr;   // 连接观测来源（可空 → 不渲染连接 gauge）
 };
 
 namespace detail {
@@ -450,6 +461,9 @@ struct boot_runner<type_list<Ts...>, type_list<Hs...>, type_list<Ls...>> {
             if (auto v = cfg->get_expanded("server.send_timeout_ms")) {
                 try { sc.send_timeout_ms = std::stoul(std::string(*v)); } catch (...) {}
             }
+            if (auto v = cfg->get_expanded("server.shutdown_grace_ms")) {
+                try { sc.shutdown_grace_ms = std::stoul(std::string(*v)); } catch (...) {}
+            }
         }
         // 全局错误层：registry 与 handler 先于 server 构造，保证生命周期覆盖 run。
         web::error_registry errors;
@@ -476,7 +490,7 @@ struct boot_runner<type_list<Ts...>, type_list<Hs...>, type_list<Ls...>> {
         // 内建运维端点：/health /beans（health）/ /metrics（指标）。
         // 按清单下标挂载：同基类的多个 bean 用类型 get 会歧义；
         health_endpoint<context<Ts...>> ops(ctx);
-        metrics_endpoint<context<Ts...>> ops_metrics(ctx);
+        metrics_endpoint<context<Ts...>> ops_metrics(ctx, &s);   // &s：连接观测
         s.mount(ops);
         s.mount(ops_metrics);
         // 未激活 profile 的 bean 不挂载。切面从容器取：handler / 控制器上的

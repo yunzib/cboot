@@ -1,0 +1,97 @@
+# cboot-framework k8s 部署示例
+#
+# 对应框架内建能力（零额外配置即可工作）：
+#   - 三探针：GET /livez（恒 200）/ GET /readyz（依赖健康联动，DOWN → 503）
+#            / GET /startupz（容器构造完成即 200）
+#   - 指标：GET /metrics（Prometheus 文本；cboot_web_connections_active /
+#           cboot_web_connections_accepted_total 可作 HPA 扩缩容依据）
+#   - 日志：单行 JSON 输出到 stdout（kubectl logs 直接可读）
+#   - 优雅停机：SIGTERM → 停止 accept → 排空在途请求（server.shutdown_grace_ms，
+#           默认 30000）→ PreDestroy
+#
+# 关键对齐：terminationGracePeriodSeconds 必须 > shutdown_grace_ms
+#（留出宽限 + PreDestroy + 进程收尾的余量），否则 Pod 会被强杀、排空失效。
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cboot-app
+  labels:
+    app: cboot-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cboot-app
+  template:
+    metadata:
+      labels:
+        app: cboot-app
+    spec:
+      # 优雅停机总预算：宽限 30s + 余量（PreDestroy / 进程收尾）
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: app
+          image: registry.example.com/cboot-app:1.0.0
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: CB_SERVER_PORT          # CB_ 前缀环境变量覆盖配置
+              value: "8080"
+            - name: CB_PROFILES_ACTIVE      # cboot.profiles.active
+              value: "prod"
+            # 停机排空宽限（毫秒）。与 terminationGracePeriodSeconds 对齐：
+            # 必须小于其值并留出 PreDestroy 余量
+            - name: CB_SERVER_SHUTDOWN_GRACE_MS
+              value: "30000"
+          readinessProbe:
+            httpGet:
+              path: /readyz                 # 依赖 DOWN → 503，只摘流量不重启
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /livez                  # 恒 200，不看依赖（防误杀）
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /startupz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30            # 启动慢的应用调大（30×2s = 60s 窗口）
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
+---
+# HPA 示例：以连接数/在途请求为扩缩容依据（/metrics 由 Prometheus 抓取，
+# 此处经 Prometheus Adapter 暴露为 custom.metrics.k8s.io 指标）
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cboot-app
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: cboot-app
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Pod
+      pods:
+        metric:
+          name: cboot_web_connections_active   # 经 Prometheus Adapter 映射
+        target:
+          type: AverageValue
+          averageValue: "1000"                 # 每 Pod 平均连接数阈值
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300          # 缩容稳定窗口，防抖动

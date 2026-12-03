@@ -47,10 +47,16 @@ constexpr auto kIdleTimeout = std::chrono::milliseconds(15'000);
 constexpr auto kRequestDeadline = std::chrono::milliseconds(30'000);
 
 struct conn {
-    conn(SOCKET s, const router& r, std::size_t handler_timeout_ms)
-        : sock(s), session(r, handler_timeout_ms) {
+    conn(SOCKET s, const router& r, std::size_t handler_timeout_ms,
+         backend_stats st)
+        : sock(s), session(r, handler_timeout_ms), stats(st) {
         pending.reserve(512);        // 热路径零分配起步
         wbuf.reserve(512);
+        if (stats.active_conns) stats.active_conns->fetch_add(1);   // 建连计入（对称点见析构/close_conn）
+    }
+    ~conn() {
+        // 未经 close_conn 的连接（建连失败/终局销毁）在此对称递减
+        if (!closing && stats.active_conns) stats.active_conns->fetch_sub(1);
     }
     SOCKET sock;
     http_session session;
@@ -75,6 +81,7 @@ struct conn {
     async_event write_ev;
     std::chrono::steady_clock::time_point request_start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_active = request_start;
+    backend_stats stats;      // 连接计数回填（server 层观测）
 
     // 连接协程：声明在最后 → 析构最先（协程帧先于连接状态释放）
     task<void> serve;
@@ -86,6 +93,10 @@ struct engine {
     LPFN_ACCEPTEX accept_ex = nullptr;
     const router* routes = nullptr;
     std::atomic<bool>* stopping = nullptr;
+
+    backend_stats stats;                    // 连接计数回填（观测）
+    std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限（0 = 立即关闭）
+    std::chrono::steady_clock::time_point stop_time{};   // stop 时刻（排空计时锚点）
 
     std::mutex mu;                                  // 保护 conns
     std::vector<std::unique_ptr<conn>> conns;
@@ -103,14 +114,30 @@ struct engine {
     std::size_t send_timeout_ms = 30'000;
 };
 
-/** @brief 关闭连接（调用方须持有 conn.mu） */
+/** @brief 关闭连接（调用方须持有 conn.mu）；active 计数在此对称递减 */
 void close_conn(conn& c) {
     if (c.closing) return;
     c.closing = true;
+    if (c.stats.active_conns) c.stats.active_conns->fetch_sub(1);
     ::CancelIoEx(reinterpret_cast<HANDLE>(c.sock), &c.rov);
     ::CancelIoEx(reinterpret_cast<HANDLE>(c.sock), &c.wov);
     ::closesocket(c.sock);
     c.sock = INVALID_SOCKET;
+}
+
+/**
+ * @brief 停机排空判定（worker/sweeper 退出条件）
+ *
+ * stopping 置位后：在途连接清零 → 立即收尾；否则等宽限期到
+ * （宽限内 sweeper 负责关闭空闲连接，在途请求处理完由会话关闭）。
+ */
+bool drain_finished(const engine& e) {
+    if (!e.stopping->load()) return false;
+    if (e.shutdown_grace_ms == 0) return true;              // 0 = 立即关闭
+    if (e.stop_time == std::chrono::steady_clock::time_point{}) return false;
+    if (e.stats.active_conns && e.stats.active_conns->load() == 0) return true;
+    return std::chrono::steady_clock::now() - e.stop_time
+           >= std::chrono::milliseconds(e.shutdown_grace_ms);
 }
 
 void start_write(conn& c) {
@@ -210,19 +237,21 @@ void on_accept(engine& e, BOOL ok) {
         }
     }
 
-    auto c = std::make_unique<conn>(e.asock, *e.routes, e.handler_timeout_ms);
+    auto c = std::make_unique<conn>(e.asock, *e.routes, e.handler_timeout_ms,
+                                    e.stats);
     e.asock = INVALID_SOCKET;
     if (::CreateIoCompletionPort(reinterpret_cast<HANDLE>(c->sock), e.iocp,
                                  reinterpret_cast<ULONG_PTR>(c.get()), 0) == nullptr) {
         ::closesocket(c->sock);
         post_accept_locked(e);
-        return;
+        return;    // conn 析构对称递减 active（未 close_conn 路径）
     }
     conn* p = c.get();
     {
         std::lock_guard el(e.mu);
         e.conns.push_back(std::move(c));
     }
+    if (e.stats.accepted_conns) e.stats.accepted_conns->fetch_add(1);
     {
         std::lock_guard cl(p->mu);
         post_read(*p);                       // 先挂读（完成经事件唤醒协程）
@@ -302,11 +331,19 @@ void sweep(engine& e) {
         post_accept_locked(e);
     }
     const auto now = std::chrono::steady_clock::now();
+    const bool stopping = e.stopping->load();
     std::lock_guard el(e.mu);
     for (auto& p : e.conns) {
         conn& c = *p;
         std::lock_guard cl(c.mu);
         if (c.closing) continue;
+        if (stopping) {
+            // 停机排空：无在途请求的连接（空闲 keep-alive/半开）立即关闭；
+            // 有在途请求的（读入中/待写/写出中）保留，处理完由会话路径关闭
+            if (c.pending.empty() && !c.writing && !c.session.pending())
+                close_conn(c);
+            continue;
+        }
         if (now - c.last_active > kIdleTimeout) { close_conn(c); continue; }
         // 写超时：慢客户端不读 → 放弃连接
         if (c.writing && now - c.write_started > std::chrono::milliseconds(e.send_timeout_ms)) {
@@ -325,10 +362,11 @@ void sweep(engine& e) {
 void worker_loop(engine& e) {
     OVERLAPPED_ENTRY entries[32];
     for (;;) {
+        if (drain_finished(e)) return;    // 停机且排空完成（在途清零/宽限到）
         ULONG count = 0;
         const BOOL ok = ::GetQueuedCompletionStatusEx(e.iocp, entries, 32, &count,
                                                       500, FALSE);
-        if (e.stopping->load()) return;
+        if (drain_finished(e)) return;
         if (!ok) {
             const DWORD err = ::GetLastError();
             if (err != WAIT_TIMEOUT)
@@ -382,13 +420,14 @@ engine* as_engine(void* p) { return static_cast<engine*>(p); }
 
 } // namespace
 
-backend_handle iocp_create(router& r, unsigned short port, std::size_t workers,
-                           std::size_t max_conns, std::size_t handler_timeout_ms) {
+backend_handle iocp_create(router& r, const backend_start& start) {
     auto e = std::make_unique<engine>();
     e->routes = &r;
-    e->max_conns = max_conns;
-    e->handler_timeout_ms = handler_timeout_ms;
-    std::size_t n = workers;
+    e->max_conns = start.max_conns;
+    e->handler_timeout_ms = start.handler_timeout_ms;
+    e->shutdown_grace_ms = start.shutdown_grace_ms;
+    e->stats = start.stats;
+    std::size_t n = start.workers;
     if (n == 0) n = std::max<std::size_t>(1, std::thread::hardware_concurrency());
     e->worker_count = std::min(n, kMaxWorkers);
 
@@ -403,7 +442,7 @@ backend_handle iocp_create(router& r, unsigned short port, std::size_t workers,
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
+    addr.sin_port = htons(start.port);
     if (::bind(e->listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
         ::closesocket(e->listen_sock);
         return {};
@@ -456,10 +495,10 @@ int iocp_run(backend_handle h, std::atomic<bool>& stopping) {
     for (std::size_t i = 0; i < e.worker_count; ++i)
         workers.emplace_back([&e] { worker_loop(e); });
 
-    std::jthread sweeper([&e, &stopping] {
-        while (!stopping.load()) {
+    std::jthread sweeper([&e] {
+        while (!drain_finished(e)) {   // 排空期继续 sweep：关空闲连接 + reap
             std::this_thread::sleep_for(kSweepInterval);
-            if (stopping.load()) break;
+            if (drain_finished(e)) break;
             sweep(e);
         }
     });
@@ -472,6 +511,8 @@ int iocp_run(backend_handle h, std::atomic<bool>& stopping) {
 
 void iocp_stop(void* p) {
     engine& e = *as_engine(p);
+    if (e.stop_time == std::chrono::steady_clock::time_point{})
+        e.stop_time = std::chrono::steady_clock::now();   // 排空宽限计时锚点（幂等）
     SOCKET ls = e.listen_sock;
     if (ls != INVALID_SOCKET) {
         ::shutdown(ls, SD_BOTH);

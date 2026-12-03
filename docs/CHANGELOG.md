@@ -15,9 +15,28 @@
 - 停机序列固化为三后端统一口径：置位 → 停 accept → 排空 → 销毁。
 - 函数表预留观测缝 `backend_stats`（`active_conns` / `accepted_conns`
   指针槽位，默认空），供后续连接数/在途请求指标接入。
-- 验证：Debug/Release 双树 40/40 ctest 全绿（含 Windows 下选 epoll
+- 验证：Debug/Release 双树 ctest 全绿（含 Windows 下选 epoll
   的明确报错路径）；IOCP 基线不回退（流水线 plain ~2.1M /
   json ~2.1–2.4M req/s，顺序 65–93k，均在基线波动区间）。
+
+### 新增
+- 停机排空（三后端）：SIGTERM 后停止 accept，等**在途请求处理完毕**
+  才退出——IOCP worker/sweeper 排空期继续驱动完成包、空闲连接立即
+  关闭（宽限由 sweeper 兜底）；epoll 主循环排空期继续驱动事件；
+  threads 后端 stop 时把空闲 keep-alive 连接的 recv 等待缩至 200ms
+  （不 shutdown 在途连接，响应照常发送）。宽限期新配置
+  `server.shutdown_grace_ms`（默认 30000，0 = 立即关闭）；排空期
+  响应带 `Connection: close`（session 层已有语义）。验收：
+  `drain_smoke` / `drain_iocp_smoke`（慢请求停机后响应仍完整送达）。
+- 连接观测：三后端连接计数统一回填 server 原子（建连 +1 / 关闭 -1，
+  `backend_start.stats` 缝注入）；`/metrics` 新增
+  `cboot_web_connections_active`（gauge）与
+  `cboot_web_connections_accepted_total`（counter）——HPA 扩缩容依据。
+  app 级 `metrics_endpoint` 直读 server 访问器渲染，零新模块依赖。
+- k8s 部署示例：`examples/k8s/deployment.yaml`——Deployment（三探针、
+  资源、`CB_` 环境变量、`terminationGracePeriodSeconds` 与
+  `shutdown_grace_ms` 对齐说明）+ HPA（连接数指标 + 缩容稳定窗口）；
+  使用手册停机一节同步排空语义与对齐要求。
 
 # 0.2.0 — 2026-11-28
 

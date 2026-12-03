@@ -197,7 +197,7 @@ cmake --build --preset gcc-release
 ## 4.2 测试
 
 ```bash
-ctest --preset gcc                  # 32 项（MySQL + OpenSSL + PostgreSQL 启用时；裁剪后相应减少）
+ctest --preset gcc                  # 40 项（MySQL + OpenSSL + PostgreSQL 启用时；裁剪后相应减少）
 ctest --test-dir build-release --output-on-failure
 ```
 
