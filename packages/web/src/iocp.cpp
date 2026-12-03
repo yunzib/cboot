@@ -382,8 +382,8 @@ engine* as_engine(void* p) { return static_cast<engine*>(p); }
 
 } // namespace
 
-iocp_handle iocp_create(router& r, unsigned short port, std::size_t workers,
-                        std::size_t max_conns, std::size_t handler_timeout_ms) {
+backend_handle iocp_create(router& r, unsigned short port, std::size_t workers,
+                           std::size_t max_conns, std::size_t handler_timeout_ms) {
     auto e = std::make_unique<engine>();
     e->routes = &r;
     e->max_conns = max_conns;
@@ -447,7 +447,7 @@ iocp_handle iocp_create(router& r, unsigned short port, std::size_t workers,
     return {e.release(), bound};
 }
 
-int iocp_run(iocp_handle h, std::atomic<bool>& stopping) {
+int iocp_run(backend_handle h, std::atomic<bool>& stopping) {
     engine& e = *as_engine(h.engine);
     e.stopping = &stopping;
 

@@ -8,3 +8,4 @@ build-test/
 build-debug/
 build-rwdi/
 .vscode/cache/
+.workbuddy

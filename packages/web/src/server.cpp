@@ -13,8 +13,13 @@ module;
 #define _CPUID_H_INCLUDED
 
 #define WIN32_LEAN_AND_MEAN
+#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else    // POSIX 头集随平台迁移启用（threads 后端整体移植时一并收口）
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 module cboot.web.server;
 
@@ -41,27 +46,22 @@ void send_all(SOCKET s, std::string_view data) {
 } // namespace
 
 int server::run() {
-    // ── IOCP 后端（Windows 高并发；实现于 src/web/iocp.cpp）──
-    if (io_ == server_io::iocp) {
-        detail::iocp_handle h = detail::iocp_create(router_, port_, worker_count_, max_conns_,
-                                 handler_timeout_ms_);
-        if (!h.engine)
+    // ── 引擎后端（iocp/epoll）：查表分发 ──
+    if (io_ != server_io::threads) {
+        const detail::backend_ops* ops = detail::backend_for(io_);
+        if (!ops)
+            throw std::runtime_error("cboot.web: unknown io backend");
+        detail::backend_handle h = ops->create(router_, port_, worker_count_,
+                                               max_conns_, handler_timeout_ms_);
+        if (!h.engine) {
+            if (io_ == server_io::epoll)
+                throw std::runtime_error(
+                    "cboot.web: epoll backend unavailable (requires Linux build)");
             throw std::runtime_error("cboot.web: iocp init failed");
+        }
         bound_port_ = h.port;
-        iocp_engine_ = h.engine;      // 生命周期至析构（stop 需能触达）
-        return detail::iocp_run(h, stopping_);
-    }
-
-    // ── epoll 后端（Linux；实现于 src/web/epoll.cpp，非 Linux 明确报错）──
-    if (io_ == server_io::epoll) {
-        detail::epoll_handle h = detail::epoll_create(router_, port_, worker_count_, max_conns_,
-                                 handler_timeout_ms_);
-        if (!h.engine)
-            throw std::runtime_error(
-                "cboot.web: epoll backend unavailable (requires Linux build)");
-        bound_port_ = h.port;
-        epoll_engine_ = h.engine;
-        return detail::epoll_run(h, stopping_);
+        backend_engine_ = h.engine;   // 生命周期至析构（stop 需能触达）
+        return ops->run(h, stopping_);
     }
 
     // ── 线程后端：阻塞 recv + 连接线程池 ──
@@ -223,3 +223,56 @@ void server::handle_client(SOCKET c) {
         }
     }
 }
+
+// ═══ 后端函数表与平台启动缝（实现） ═══
+// 统一口径见 server.cppm detail 注释：只统一入口级调用，
+// 后端内部模型（IOCP 完成 / epoll 就绪）保持自洽。
+namespace detail {
+
+const backend_ops* backend_for(server_io io) {
+#if defined(_WIN32)
+    static const backend_ops iocp_ops{
+        &iocp_create, &iocp_run, &iocp_stop, &iocp_destroy, backend_stats{},
+    };
+    if (io == server_io::iocp) return &iocp_ops;
+#endif
+    // epoll：Linux 真实现 / 非 Linux 空实现（create 返回空句柄 → run() 明确报错）
+    static const backend_ops epoll_ops{
+        &epoll_create, &epoll_run, &epoll_stop, &epoll_destroy, backend_stats{},
+    };
+    if (io == server_io::epoll) return &epoll_ops;
+    return nullptr;
+}
+
+// 平台启动缝：winsock 生命周期收口在实现单元；POSIX 分支随平台迁移启用
+void net_startup() {
+#if defined(_WIN32)
+    WSADATA d;
+    if (WSAStartup(MAKEWORD(2, 2), &d) != 0)
+        throw std::runtime_error("cboot.web: WSAStartup failed");
+#endif
+}
+
+void net_teardown() {
+#if defined(_WIN32)
+    WSACleanup();
+#endif
+}
+
+void net_close_socket(SOCKET s) {
+#if defined(_WIN32)
+    ::closesocket(s);
+#else
+    ::close(s);
+#endif
+}
+
+void net_shutdown_both(SOCKET s) {
+#if defined(_WIN32)
+    ::shutdown(s, SD_BOTH);
+#else
+    ::shutdown(s, SHUT_RDWR);
+#endif
+}
+
+} // namespace detail

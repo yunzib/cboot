@@ -210,8 +210,8 @@ int create_listen(unsigned short port, unsigned short& bound) {
 
 } // namespace
 
-epoll_handle epoll_create(router& r, unsigned short port, std::size_t workers,
-                          std::size_t max_conns, std::size_t handler_timeout_ms) {
+backend_handle epoll_create(router& r, unsigned short port, std::size_t workers,
+                            std::size_t max_conns, std::size_t handler_timeout_ms) {
     (void)workers;    // 单线程 reactor（多 reactor 需 SO_REUSEPORT 分片，后续项）
     auto e = std::make_unique<engine>();
     e->routes = &r;
@@ -245,7 +245,7 @@ epoll_handle epoll_create(router& r, unsigned short port, std::size_t workers,
     return {e.release(), bound};
 }
 
-int epoll_run(epoll_handle h, std::atomic<bool>& stopping) {
+int epoll_run(backend_handle h, std::atomic<bool>& stopping) {
     engine& e = *static_cast<engine*>(h.engine);
     e.stopping = &stopping;
     auto last_sweep = std::chrono::steady_clock::now();
@@ -309,9 +309,9 @@ void epoll_destroy(void* p) {
 
 #else  // 非 Linux：空实现（server::run() 明确报错）
 
-epoll_handle epoll_create(router&, unsigned short, std::size_t, std::size_t,
-                              std::size_t) { return {}; }
-int epoll_run(epoll_handle, std::atomic<bool>&) { return 1; }
+backend_handle epoll_create(router&, unsigned short, std::size_t, std::size_t,
+                            std::size_t) { return {}; }
+int epoll_run(backend_handle, std::atomic<bool>&) { return 1; }
 void epoll_stop(void*) {}
 void epoll_destroy(void*) {}
 

@@ -31,28 +31,57 @@ export enum class server_io {
     epoll,     // 就绪事件（Linux；Windows 上选择会明确报错）
 };
 
-/** @brief IOCP / epoll 引擎句柄（src/web/iocp.cpp、src/web/epoll.cpp 实现） */
+/**
+ * @brief 传输后端统一缝：句柄 + 四操作函数表
+ *
+ * 统一范围仅入口级调用（引擎创建/运行/停机/销毁）——后端内部实现
+ * （IOCP 完成模型 / epoll 就绪模型）保持自洽，不做模型归一。
+ * 分发只发生在 run/stop/析构，不在热路径——函数表零性能影响。
+ */
 namespace detail {
-    struct iocp_handle {
+    struct backend_handle {
         void* engine = nullptr;
         unsigned short port = 0;
     };
-    iocp_handle iocp_create(router& r, unsigned short port, std::size_t workers,
-                            std::size_t max_conns, std::size_t handler_timeout_ms);
-    int iocp_run(iocp_handle h, std::atomic<bool>& stopping);
+
+    /** @brief 观测缝（预留）：默认空 → 未接观测；连接数/在途请求指标接入点 */
+    struct backend_stats {
+        std::atomic<std::size_t>* active_conns = nullptr;    // 在途连接
+        std::atomic<std::size_t>* accepted_conns = nullptr;  // 累计接受
+    };
+
+    struct backend_ops {
+        backend_handle (*create)(router& r, unsigned short port,
+                                 std::size_t workers, std::size_t max_conns,
+                                 std::size_t handler_timeout_ms);
+        int  (*run)(backend_handle h, std::atomic<bool>& stopping);
+        void (*stop)(void* engine);
+        void (*destroy)(void* engine);
+        backend_stats stats{};    // 默认空 → 未接观测
+    };
+
+    // 引擎实现（src/web/iocp.cpp / src/web/epoll.cpp）
+    // epoll 非 Linux 平台为空实现（create 返回空句柄 → run() 明确报错）
+    backend_handle iocp_create(router& r, unsigned short port, std::size_t workers,
+                               std::size_t max_conns, std::size_t handler_timeout_ms);
+    int  iocp_run(backend_handle h, std::atomic<bool>& stopping);
     void iocp_stop(void* engine);
     void iocp_destroy(void* engine);
-
-    // epoll 后端（Linux 条件编译；非 Linux 平台返回空句柄 → run() 明确报错）
-    struct epoll_handle {
-        void* engine = nullptr;
-        unsigned short port = 0;
-    };
-    epoll_handle epoll_create(router& r, unsigned short port, std::size_t workers,
-                              std::size_t max_conns, std::size_t handler_timeout_ms);
-    int epoll_run(epoll_handle h, std::atomic<bool>& stopping);
+    backend_handle epoll_create(router& r, unsigned short port, std::size_t workers,
+                                std::size_t max_conns, std::size_t handler_timeout_ms);
+    int  epoll_run(backend_handle h, std::atomic<bool>& stopping);
     void epoll_stop(void* engine);
     void epoll_destroy(void* engine);
+
+    /** @brief 查表分发：threads 后端不经此表（server.cpp 内嵌实现） */
+    const backend_ops* backend_for(server_io io);
+
+    // 平台启动缝：winsock 生命周期收进 helper——server 类不裸露平台细节
+    // 实现于 src/web/server.cpp；POSIX 分支随平台迁移启用
+    void net_startup();               // Windows: WSAStartup；POSIX: 空操作
+    void net_teardown();              // Windows: WSACleanup；POSIX: 空操作
+    void net_close_socket(SOCKET s);  // Windows: closesocket；POSIX: close
+    void net_shutdown_both(SOCKET s); // Windows: SD_BOTH；POSIX: SHUT_RDWR
 } // namespace detail
 
 /** @brief 服务器配置（可扩展；避免位置参数膨胀） */
@@ -82,22 +111,24 @@ public:
           max_conns_(cfg.max_connections),
           handler_timeout_ms_(cfg.handler_timeout_ms),
           send_timeout_ms_(cfg.send_timeout_ms) {
-        WSADATA d;
-        if (WSAStartup(MAKEWORD(2, 2), &d) != 0)
-            throw std::runtime_error("cboot.web: WSAStartup failed");
-        wsa_started_ = true;
+        detail::net_startup();    // 平台启动缝（Windows: WSAStartup）
+        net_started_ = true;
     }
     /** @brief 兼容旧形式（port, workers, io） */
     explicit server(unsigned short port = 8080, std::size_t workers = 0,
                     server_io io = server_io::threads)
         : server(server_config{.port = port, .workers = workers, .io = io}) {}
     ~server() {
-        if (iocp_engine_) detail::iocp_destroy(iocp_engine_);
-        if (epoll_engine_) detail::epoll_destroy(epoll_engine_);
+        // 停机序列（三后端统一口径）：
+        // 引擎销毁 → 工作线程排空 join → 关监听 → 平台清理
+        if (backend_engine_) {
+            if (const detail::backend_ops* ops = detail::backend_for(io_))
+                ops->destroy(backend_engine_);
+        }
         shutdown_workers();
         SOCKET s = listen_sock_.exchange(INVALID_SOCKET);
-        if (s != INVALID_SOCKET) ::closesocket(s);
-        if (wsa_started_) WSACleanup();
+        if (s != INVALID_SOCKET) detail::net_close_socket(s);
+        if (net_started_) detail::net_teardown();
     }
     server(const server&) = delete;
     server& operator=(const server&) = delete;
@@ -142,20 +173,25 @@ public:
     unsigned short port() const { return bound_port_.load(); }
 
     /**
-     * @brief 停止服务（幂等）
+     * @brief 停止服务（幂等）——停机序列三后端统一口径
+     *
+     * 统一顺序：1) 置位 stopping_（引擎循环与线程池的唯一退出通道）
+     *          2) 引擎级停机（查表分发：IOCP 唤醒包 / epoll eventfd + 关监听）
+     *          3) 关闭监听套接字 + 唤醒工作线程（排空队列后退出）
      *
      * WinSock 纪律：跨线程 closesocket 不能可靠唤醒阻塞中的 accept——
-     * 循环侧用 select(100ms 超时) 轮询 stopping_ 标志；stop 置位、
-     * 关闭 listen 套接字并唤醒工作线程（排空队列后退出）
+     * 循环侧用 select(100ms 超时) 轮询 stopping_ 标志
      */
     void stop() {
         stopping_.store(true);
-        if (iocp_engine_) detail::iocp_stop(iocp_engine_);
-        if (epoll_engine_) detail::epoll_stop(epoll_engine_);
+        if (backend_engine_) {
+            if (const detail::backend_ops* ops = detail::backend_for(io_))
+                ops->stop(backend_engine_);
+        }
         SOCKET s = listen_sock_.exchange(INVALID_SOCKET);
         if (s != INVALID_SOCKET) {
-            ::shutdown(s, SD_BOTH);      // 尽力唤醒阻塞方（非唯一唤醒手段）
-            ::closesocket(s);
+            detail::net_shutdown_both(s);    // 尽力唤醒阻塞方（非唯一唤醒手段）
+            detail::net_close_socket(s);
         }
         {
             std::lock_guard lk(pool_mu_);
@@ -181,9 +217,8 @@ private:
 
     std::atomic<bool> stopping_{false};
     std::atomic<SOCKET> listen_sock_{INVALID_SOCKET};
-    bool wsa_started_ = false;
-    void* iocp_engine_ = nullptr;    // IOCP 引擎（run 时创建）
-    void* epoll_engine_ = nullptr;   // epoll 引擎（Linux；run 时创建）
+    bool net_started_ = false;       // 平台启动缝（net_startup 成功标志）
+    void* backend_engine_ = nullptr; // 引擎后端句柄（iocp/epoll；run 时创建，查表分发）
 
     // 连接队列 + 工作线程
     std::mutex pool_mu_;

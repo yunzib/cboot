@@ -1,5 +1,24 @@
 # 更新日志
 
+# 0.2.0 — 2026-12-03
+
+### 变更（内部重构，外部行为与配置不变）
+- web 传输后端接口统一收口：`detail` 层 `iocp_handle` / `epoll_handle`
+  两套平行句柄归一为 `backend_handle` + `backend_ops` 函数表
+  （`create` / `run` / `stop` / `destroy`，入口级调用，不在热路径）；
+  `server::run()` / `stop()` / 析构由 if 分发改查表单点分发。
+  后端内部实现（IOCP 完成模型 / epoll 就绪模型）零改动。
+- 平台启动代码下沉：`WSAStartup` / `WSACleanup` / `closesocket` /
+  `shutdown` 等平台调用从 `server` 类收进 `detail::net_startup` /
+  `net_teardown` / `net_close_socket` / `net_shutdown_both`
+  （Windows 实现于 `src/server.cpp`，POSIX 分支已预备）。
+- 停机序列固化为三后端统一口径：置位 → 停 accept → 排空 → 销毁。
+- 函数表预留观测缝 `backend_stats`（`active_conns` / `accepted_conns`
+  指针槽位，默认空），供后续连接数/在途请求指标接入。
+- 验证：Debug/Release 双树 40/40 ctest 全绿（含 Windows 下选 epoll
+  的明确报错路径）；IOCP 基线不回退（流水线 plain ~2.1M /
+  json ~2.1–2.4M req/s，顺序 65–93k，均在基线波动区间）。
+
 # 0.2.0 — 2026-11-28
 
 ### 新增
