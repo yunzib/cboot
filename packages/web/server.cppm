@@ -20,6 +20,7 @@ module;
 export module cboot.web.server;
 
 import std;
+import cboot.async;
 import cboot.web.http;
 import cboot.web.middleware;
 import cboot.web.routing;
@@ -58,6 +59,7 @@ namespace detail {
         std::size_t handler_timeout_ms = 0;   // 0 = 不限
         std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限（0 = 立即关闭）
         backend_stats stats{};                // 连接计数回填（观测缝）
+        executor* offload = nullptr;   // handler 执行器（空 = IO 线程内联）
     };
 
     struct backend_ops {
@@ -98,6 +100,15 @@ export struct server_config {
     std::size_t handler_timeout_ms = 0; // 0 = 不限；handler 超预算 → 504（SLA，不可抢占）
     std::size_t send_timeout_ms = 30'000; // 写超时（慢客户端）→ 断开
     std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限：等在途请求完成（0 = 立即关闭）
+    // handler 执行器线程数：0 = 关闭 offload（IO 线程内联 dispatch，缺省）；
+    // N = 固定池。仅 iocp/epoll 后端生效——threads 后端每连接独立线程，
+    // 天然隔离，恒为内联。
+    // 缺省内联是吞吐取舍的实测结论：offload 每请求增加一次跨线程投递
+    // 与协程迁移，高频流水线吞吐实测下降约 40%（见 docs/性能测试.md）；
+    // 存在慢 handler（阻塞 DB / RPC）的服务应显式开启，建议 = server.workers
+    // （缺省即硬件并发）：恢复点在池线程，handler 之后的解析/序列化/写也在
+    // 池上执行，池小于 workers 时池即吞吐上限。
+    std::size_t offload_workers = 0;
 };
 
 /**
@@ -117,7 +128,8 @@ public:
           max_conns_(cfg.max_connections),
           handler_timeout_ms_(cfg.handler_timeout_ms),
           send_timeout_ms_(cfg.send_timeout_ms),
-          shutdown_grace_ms_(cfg.shutdown_grace_ms) {
+          shutdown_grace_ms_(cfg.shutdown_grace_ms),
+          offload_workers_(cfg.offload_workers) {
         detail::net_startup();    // 平台启动缝（Windows: WSAStartup）
         net_started_ = true;
     }
@@ -127,7 +139,12 @@ public:
         : server(server_config{.port = port, .workers = workers, .io = io}) {}
     ~server() {
         // 停机序列（三后端统一口径）：
-        // 引擎销毁 → 工作线程排空 join → 关监听 → 平台清理
+        // 1) offload 排空（宽限内等在飞 handler 完毕；超期残留任务的
+        //    恢复闭包持连接强引用，写发起在已关 socket 上为安全 no-op）
+        // 2) 引擎销毁 → 3) 工作线程排空 join → 4) 关监听 → 5) 平台清理
+        //    （执行器 join 由成员析构完成——先于 router 等后声明成员释放）
+        if (offload_)
+            (void)offload_->drain(std::chrono::milliseconds(shutdown_grace_ms_));
         if (backend_engine_) {
             if (const detail::backend_ops* ops = detail::backend_for(io_))
                 ops->destroy(backend_engine_);
@@ -183,6 +200,12 @@ public:
     std::size_t active_connections() const { return active_conns_.load(); }
     std::size_t accepted_connections() const { return accepted_conns_.load(); }
 
+    /// handler 执行器观测（metrics 端点读取；池积压 = 业务变慢的告警依据）
+    bool offload_enabled() const { return offload_ != nullptr; }
+    std::size_t offload_inflight() const {
+        return offload_ ? offload_->inflight() : 0;
+    }
+
     /**
      * @brief 停止服务（幂等）——停机序列三后端统一口径
      *
@@ -227,8 +250,14 @@ private:
     std::size_t handler_timeout_ms_ = 0;
     std::size_t send_timeout_ms_ = 30'000;
     std::size_t shutdown_grace_ms_ = 30'000; // 停机排空宽限（引擎后端使用）
+    std::size_t offload_workers_ = 0;        // 执行器线程数（0 = 内联）
+
     std::atomic<std::size_t> active_conns_{0};   // 未关闭连接数（三后端统一回填）
     std::atomic<std::size_t> accepted_conns_{0}; // 累计接受连接数
+
+    // handler 执行器（run 时按需创建；声明在连接观测之后 → 析构先于
+    // router_ 等更早声明成员——闭包引用的 router 在 join 完成前始终有效）
+    std::unique_ptr<executor> offload_;
 
     std::atomic<bool> stopping_{false};
     std::atomic<SOCKET> listen_sock_{INVALID_SOCKET};

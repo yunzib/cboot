@@ -156,6 +156,16 @@ target_compile_definitions(cboot_drain_iocp_smoke PRIVATE CBOOT_TEST_IO=1)
 target_link_libraries(cboot_drain_iocp_smoke PRIVATE cboot_web)
 add_test(NAME drain_iocp_smoke COMMAND cboot_drain_iocp_smoke)
 
+# handler offload（执行器隔离：慢 handler 不阻塞并发快请求）：线程 / IOCP
+add_executable(cboot_offload_smoke web/offload_smoke.cpp)
+target_link_libraries(cboot_offload_smoke PRIVATE cboot_web)
+add_test(NAME offload_smoke COMMAND cboot_offload_smoke)
+
+add_executable(cboot_offload_iocp_smoke web/offload_smoke.cpp)
+target_compile_definitions(cboot_offload_iocp_smoke PRIVATE CBOOT_TEST_IO=1)
+target_link_libraries(cboot_offload_iocp_smoke PRIVATE cboot_web)
+add_test(NAME offload_iocp_smoke COMMAND cboot_offload_iocp_smoke)
+
 # ── bench：非 ctest 用例，手动运行 ──────────────────────────────────────
 add_executable(cboot_bench bench/bench.cpp)
 target_link_libraries(cboot_bench PRIVATE cboot_web)
@@ -225,4 +235,5 @@ set_tests_properties(
     backpressure_smoke backpressure_iocp_smoke
     handler_timeout_smoke handler_timeout_iocp_smoke
     drain_smoke drain_iocp_smoke
+    offload_smoke offload_iocp_smoke
     PROPERTIES TIMEOUT 30)

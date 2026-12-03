@@ -17,8 +17,10 @@ import std;
  *   - 异常经 promise 捕获，由 await_resume / sync_wait 重新抛出
  *   - 外部事件等待用 awaitable_event（由 I/O 后端完成通知时 set()）
  *
- * 当前边界：无自带调度器。sync_wait 只适用于"不会挂起在外部事件上"的任务；
+ * 当前边界：sync_wait 只适用于"不会挂起在外部事件上"的任务；
  * 事件驱动场景由宿主循环（IOCP/epoll）在完成时 set() 并恢复协程。
+ * 业务线程池（handler offload）由 executor 提供——投递 + 持锁恢复，
+ * 供连接后端把慢 handler 从 IO 线程剥离。
  *
  * 生命周期陷阱（Release 才暴露的 UB，实测踩过）：
  *   协程 lambda（`[&]{ ... co_await ... }()`）的捕获位于闭包对象中，而闭包
@@ -218,4 +220,271 @@ public:
 private:
     bool set_ = false;
     std::coroutine_handle<> waiter_{};
+};
+
+// ==================== 执行器（业务线程池） ====================
+
+/**
+ * @brief 固定线程池 — handler / 业务代码的执行器（IO 线程与业务执行分离）
+ *
+ * 定位：补齐本模块"无自带调度器"的边界。IO 线程（IOCP worker / epoll
+ * reactor）只做协议解析与 I/O；handler 经 schedule() 投递到本池执行，
+ * 完成后**持调用方指定的锁**同步恢复等待协程——协程随线程迁移，后续
+ * 序列化 / 写发起直接在池线程上进行，无需跳回 IO 线程（overlapped /
+ * epoll_ctl 从任意线程发起均安全）。
+ *
+ * 队列：Vyukov MPMC 有界环（1024 槽，槽级 sequence 无锁收发）+ 环满溢出
+ * deque + spin-then-block（短自旋抗高频抖动，长空转入条件变量休眠，
+ * 休眠带 100ms 有界等待兜底唤醒丢失）。
+ *
+ * 生命周期：
+ *   - shutdown 后 submit：就地执行（调用方线程；不丢弃、不排队）
+ *   - drain(limit)：等待在飞任务（含执行中）清零，超时返回 false
+ *   - shutdown()：拒绝新任务 + 唤醒全部 worker；worker 排干队列后退出
+ *   - 析构 = shutdown + join（在飞任务完成为界，同步 handler 不可抢占）
+ *
+ * 线程纪律（恢复语义，与 IOCP worker 恢复连接协程同款）：
+ *   schedule 的闭包在持 *resume_mu 下调用 h.resume()——恢复期间协程
+ *   访问的连接状态受同一把锁保护；keepalive 持有到恢复完成，保证
+ *   resume_mu 与协程帧引用的数据（连接缓冲视图）存活。
+ */
+export class executor {
+public:
+    explicit executor(std::size_t workers = 0) {
+        std::size_t n = workers;
+        if (n == 0) n = std::thread::hardware_concurrency();
+        if (n == 0) n = 1;
+        n = std::min<std::size_t>(n, 64);
+        ring_ = std::make_unique<cell[]>(kRingSize);
+        for (std::size_t i = 0; i < kRingSize; ++i)
+            ring_[i].seq.store(i, std::memory_order_relaxed);
+        workers_.reserve(n);
+        for (std::size_t i = 0; i < n; ++i)
+            workers_.emplace_back([this] { loop(); });
+    }
+
+    ~executor() { shutdown(); }
+
+    executor(const executor&) = delete;
+    executor& operator=(const executor&) = delete;
+
+    /**
+     * @brief 投递任务并等待完成（协程挂起点）
+     *
+     * job 在池线程执行；完毕后持 *resume_mu（若非空）恢复等待协程（协程
+     * 在池线程上继续）。keepalive 强引用持有至恢复完成（连接后端传
+     * shared_ptr，保证请求视图与锁存活）。job 抛出的异常在 co_await 处
+     * 重新抛出（经帧内 exception_ptr 桥接）。
+     *
+     * 挂起期间协程帧稳定：job 闭包引用的帧局部变量在恢复前不被触碰。
+     */
+    task<void> schedule(std::function<void()> job,
+                        std::shared_ptr<void> keepalive = nullptr,
+                        std::mutex* resume_mu = nullptr) {
+        co_await sched_awaiter{this, std::move(job), std::move(keepalive), resume_mu};
+    }
+
+    /// @brief 在飞任务数（已入队 + 执行中；观测 / 排空依据）
+    std::size_t inflight() const noexcept {
+        return inflight_.load(std::memory_order_relaxed);
+    }
+
+    /// @brief worker 线程数
+    std::size_t worker_count() const noexcept { return workers_.size(); }
+
+    /// @brief 排空：等在飞任务清零（含正在执行的），超时返回 false
+    bool drain(std::chrono::milliseconds limit) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (inflight_.load(std::memory_order_acquire) != 0) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
+
+    /// @brief 关停（幂等）：拒绝新任务（就地执行）、唤醒 worker 排干退出
+    void shutdown() noexcept {
+        {
+            std::lock_guard lk(ovf_mu_);
+            stopped_ = true;
+        }
+        idle_cv_.notify_all();
+        for (auto& t : workers_)
+            if (t.joinable()) t.join();
+    }
+
+private:
+    struct cell {
+        std::atomic<std::size_t> seq{0};
+        std::function<void()> fn;
+    };
+    static constexpr std::size_t kRingBits = 10;
+    static constexpr std::size_t kRingSize = std::size_t{1} << kRingBits;
+    static constexpr int kSpinIters = 400;
+
+    struct sched_awaiter {
+        executor* ex;
+        std::function<void()> job;
+        std::shared_ptr<void> keepalive;
+        std::mutex* resume_mu;
+        std::exception_ptr err;
+
+        bool await_ready() const noexcept { return false; }
+
+        void await_suspend(std::coroutine_handle<> h) {
+            ex->submit([this, h, j = std::move(job), k = std::move(keepalive),
+                        m = resume_mu] {
+                try {
+                    j();
+                } catch (...) {
+                    this->err = std::current_exception();
+                }
+                if (m) {
+                    std::lock_guard lk(*m);
+                    h.resume();          // 持连接锁恢复（同 worker 恢复纪律）
+                } else {
+                    h.resume();
+                }
+            });
+        }
+
+        void await_resume() {
+            if (err) std::rethrow_exception(err);
+        }
+    };
+
+    // ── 提交：环 CAS 占位 → 写槽 → 放行；满/关停走慢路径 ──
+    void submit(std::function<void()> f) {
+        inflight_.fetch_add(1, std::memory_order_relaxed);
+        if (stopped_.load(std::memory_order_relaxed)) {
+            run(std::move(f));           // 关停后：就地执行（不丢弃）
+            return;
+        }
+        std::size_t pos = enq_pos_.load(std::memory_order_relaxed);
+        for (;;) {
+            cell& c = ring_[pos & (kRingSize - 1)];
+            const std::size_t seq = c.seq.load(std::memory_order_acquire);
+            const auto dif = static_cast<std::intptr_t>(seq)
+                             - static_cast<std::intptr_t>(pos);
+            if (dif == 0
+                && enq_pos_.compare_exchange_weak(pos, pos + 1,
+                                                  std::memory_order_relaxed)) {
+                c.fn = std::move(f);
+                c.seq.store(pos + 1, std::memory_order_release);
+                wake();
+                return;
+            }
+            if (dif < 0) {               // 环满（消费者未回收一整圈）→ 溢出
+                {
+                    std::lock_guard lk(ovf_mu_);
+                    ovf_.push_back(std::move(f));
+                }
+                wake();
+                return;
+            }
+            pos = enq_pos_.load(std::memory_order_relaxed);
+        }
+    }
+
+    // ── 消费：环 CAS 占位 → 取槽 → 回收（seq 前移一整圈）──
+    bool pop_ring(std::function<void()>& out) {
+        std::size_t pos = deq_pos_.load(std::memory_order_relaxed);
+        for (;;) {
+            cell& c = ring_[pos & (kRingSize - 1)];
+            const std::size_t seq = c.seq.load(std::memory_order_acquire);
+            const auto dif = static_cast<std::intptr_t>(seq)
+                             - static_cast<std::intptr_t>(pos + 1);
+            if (dif == 0
+                && deq_pos_.compare_exchange_weak(pos, pos + 1,
+                                                  std::memory_order_relaxed)) {
+                out = std::move(c.fn);
+                c.fn = nullptr;
+                c.seq.store(pos + kRingSize, std::memory_order_release);
+                return true;
+            }
+            if (dif < 0) return false;   // 空
+            pos = deq_pos_.load(std::memory_order_relaxed);
+        }
+    }
+
+    std::function<void()> try_pop() {
+        // 溢出优先（环满期间新任务不插队到环内）
+        {
+            std::lock_guard lk(ovf_mu_);
+            if (!ovf_.empty()) {
+                auto f = std::move(ovf_.front());
+                ovf_.pop_front();
+                return f;
+            }
+        }
+        std::function<void()> f;
+        pop_ring(f);
+        return f;
+    }
+
+    void loop() {
+        for (;;) {
+            std::function<void()> f = try_pop();
+            if (!f) {
+                for (int i = 0; i < kSpinIters; ++i) {
+                    spin_pause();
+                    f = try_pop();
+                    if (f) break;
+                }
+            }
+            if (!f) {
+                // 长空转入休眠（100ms 有界等待兜底唤醒丢失）
+                std::unique_lock lk(ovf_mu_);
+                if (stopped_.load(std::memory_order_relaxed) && ovf_.empty()
+                    && inflight_.load(std::memory_order_acquire) == 0)
+                    return;
+                ++sleeping_;
+                idle_cv_.wait_for(lk, std::chrono::milliseconds(100));
+                --sleeping_;
+                continue;
+            }
+            run(std::move(f));
+            if (stopped_.load(std::memory_order_relaxed)
+                && inflight_.load(std::memory_order_acquire) == 0)
+                return;
+        }
+    }
+
+    void run(std::function<void()> f) {
+        try {
+            f();
+        } catch (...) {
+            // 任务级异常经 schedule 闭包内的 exception_ptr 桥接；
+            // 此处兜底吞掉（submit 就地执行路径无等待方）
+        }
+        inflight_.fetch_sub(1, std::memory_order_release);
+    }
+
+    void wake() {
+        if (sleeping_.load(std::memory_order_relaxed) != 0) {
+            std::lock_guard lk(ovf_mu_);
+            idle_cv_.notify_one();
+        }
+    }
+
+    static void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    std::unique_ptr<cell[]> ring_;
+    std::atomic<std::size_t> enq_pos_{0};
+    std::atomic<std::size_t> deq_pos_{0};
+
+    std::mutex ovf_mu_;                        // 溢出队列 + 休眠登记
+    std::deque<std::function<void()>> ovf_;
+    std::condition_variable idle_cv_;
+    std::atomic<std::size_t> sleeping_{0};
+
+    std::atomic<bool> stopped_{false};
+    std::atomic<std::size_t> inflight_{0};
+    std::vector<std::jthread> workers_;
 };

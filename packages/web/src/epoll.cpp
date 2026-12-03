@@ -1,10 +1,23 @@
 // cboot.web.server — epoll 后端（Linux；非 Linux 平台为空实现）
 //
-// 架构（单线程 reactor，与 IOCP 后端共享 cboot.web.session 协议层）：
-//   epoll_wait → 就绪事件 → accept / read / write（非阻塞 + EAGAIN 处理）
-//   - 每连接：fd + 会话 + 读缓冲 + 待写缓冲（部分写偏移）
+// 架构（单线程 reactor + 每连接协程，与 IOCP 后端共享 cboot.web.session）：
+//   epoll_wait → 就绪事件 → 唤醒连接协程（恢复者持 conn.mu，与 IOCP worker
+//   的恢复纪律同款——全仓库只有一种协程恢复规则）
+//   - 读侧：连接协程自驱（recv → 协议处理 → 响应冲刷），LT 模式下数据
+//     未读尽由 epoll 再次上报
+//   - offload：handler 经执行器投递，协程挂起并迁移到池线程（闭包经
+//     keepalive 持连接强引用——请求视图与协程帧寿命由引用计数保证）；
+//     执行完毕持 conn.mu 恢复协程，序列化 / 冲刷在池线程上进行
+//     （非阻塞 send / epoll_ctl 从任意线程发起均安全）
+//   - 写侧：非阻塞 send + EAGAIN → 挂 EPOLLOUT；写就绪由 reactor
+//     持锁同步冲刷（写侧不进协程）
 //   - 监听 fd 与 eventfd（停机唤醒）均注册在 epoll
-//   - 500ms 超时：空闲 15s / 半包 30s sweep
+//   - 500ms sweep：空闲 15s / 半包 30s / 写超时（持 conn.mu 逐连接检查）
+//
+// 连接寿命：engine 持 shared_ptr；offload 闭包在 handler 执行期额外持
+// 强引用——挂起于执行器的连接即使被 sweep 关闭（socket 层面）也保证
+// 协程帧与连接状态存活至恢复完成。挂起于读事件的协程帧随连接销毁
+// 一并释放（无人会再恢复它，安全）。
 //
 // 说明：本文件在 Windows 上编译为空实现（epoll_create 返回空句柄，
 // server::run() 会明确报错"requires Linux build"）。Linux 侧需 CI 验证。
@@ -26,6 +39,7 @@ module;
 module cboot.web.server;
 
 import std;
+import cboot.async;            // task / async_event / executor（连接级协程）
 import cboot.web.http;
 import cboot.web.routing;
 import cboot.web.session;
@@ -48,20 +62,36 @@ int set_nonblocking(int fd) {
     return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-struct conn {
-    conn(int f, const router& r, std::size_t handler_timeout_ms)
-        : fd(f), session(r, handler_timeout_ms) {}
+struct conn : std::enable_shared_from_this<conn> {
+    conn(int f, const router& r, std::size_t handler_timeout_ms,
+         backend_stats st)
+        : fd(f), session(r, handler_timeout_ms), stats(st) {
+        pending.reserve(512);        // 热路径零分配起步
+        if (stats.active_conns) stats.active_conns->fetch_add(1);   // 建连计入（对称点见析构/close_conn）
+    }
+    ~conn() {
+        // 未经 close_conn 的连接（终局销毁路径）在此对称递减
+        if (!closing && stats.active_conns) stats.active_conns->fetch_sub(1);
+    }
     int fd;
     http_session session;
+
     char rbuf[kReadBufSize];
     std::string pending;      // 待发送
     std::size_t sent = 0;     // pending 已发送偏移
-    std::chrono::steady_clock::time_point write_started {};
+
+    std::mutex mu;            // 连接级串行化（恢复者持锁，与 IOCP worker 同款）
     bool want_write = false;
     bool close_after = false;    // 响应已排入 pending，冲刷完再关
     bool closing = false;
+    std::chrono::steady_clock::time_point write_started{};
+    async_event read_ev;      // 读就绪 → 恢复连接协程（reactor 持锁 set）
     std::chrono::steady_clock::time_point request_start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_active = request_start;
+    backend_stats stats;      // 连接计数回填（观测）
+
+    // 连接协程：声明在最后 → 析构最先（协程帧先于连接状态释放）
+    task<void> serve;
 };
 
 struct engine {
@@ -73,11 +103,24 @@ struct engine {
     backend_stats stats;                    // 连接计数回填（观测）
     std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限（0 = 立即关闭）
     std::chrono::steady_clock::time_point stop_time{};   // stop 时刻（排空计时锚点）
+    executor* ex = nullptr;       // handler 执行器（空 = IO 线程内联）
     std::size_t max_conns = 0;      // 0 = 不限
     std::size_t handler_timeout_ms = 0;
     std::size_t send_timeout_ms = 30'000;
-    std::unordered_map<int, std::unique_ptr<conn>> conns;   // key = fd
+    std::unordered_map<int, std::shared_ptr<conn>> conns;   // key = fd
+                                                            // 共享所有权：offload 闭包在
+                                                            // handler 执行期持连接强引用
 };
+
+/** @brief 关闭连接（调用方须持有 conn.mu）；active 计数在此对称递减 */
+void close_conn(engine& e, conn& c) {
+    if (c.closing) return;
+    c.closing = true;
+    if (c.fd >= 0 && e.stats.active_conns) e.stats.active_conns->fetch_sub(1);
+    ::epoll_ctl(e.epfd, EPOLL_CTL_DEL, c.fd, nullptr);
+    ::close(c.fd);
+    c.fd = -1;
+}
 
 /** @brief 停机排空判定：stopping 后在途连接清零或宽限期到 */
 bool drain_finished(const engine& e) {
@@ -89,25 +132,17 @@ bool drain_finished(const engine& e) {
            >= std::chrono::milliseconds(e.shutdown_grace_ms);
 }
 
-void close_conn(engine& e, conn& c) {
-    if (c.closing) return;
-    c.closing = true;
-    if (c.fd >= 0 && e.stats.active_conns) e.stats.active_conns->fetch_sub(1);  // 对称递减
-    ::epoll_ctl(e.epfd, EPOLL_CTL_DEL, c.fd, nullptr);
-    ::close(c.fd);
-    c.fd = -1;
-}
-
 void want_write(engine& e, conn& c, bool on) {
     if (c.want_write == on || c.fd < 0) return;
     c.want_write = on;
+    if (on) c.write_started = std::chrono::steady_clock::now();
     epoll_event ev{};
     ev.events = EPOLLIN | EPOLLRDHUP | (on ? EPOLLOUT : 0u);
     ev.data.fd = c.fd;
     ::epoll_ctl(e.epfd, EPOLL_CTL_MOD, c.fd, &ev);
 }
 
-/** @brief 尽力刷新 pending；返回 false = 连接错误 */
+/** @brief 尽力刷新 pending；返回 false = 连接错误（调用方负责关闭） */
 bool flush(engine& e, conn& c) {
     while (c.sent < c.pending.size()) {
         const ssize_t n = ::send(c.fd, c.pending.data() + c.sent,
@@ -125,31 +160,86 @@ bool flush(engine& e, conn& c) {
     return true;
 }
 
-void on_readable(engine& e, conn& c) {
-    while (true) {
+/**
+ * @brief 连接协程：读侧驱动
+ *
+ * reactor 就绪事件（持 conn.mu）恢复本协程 → 读一次 → 协议处理 →
+ * 冲刷响应 → 回到读等待。LT 模式：数据未读尽时 epoll 再次上报，
+ * 无需手动循环（EAGAIN 即读尽，回到事件等待）。
+ *
+ * offload（e.ex 非空）：handler 经 schedule 投递到执行器线程，协程
+ * 挂起（reactor 释放 conn.mu 继续处理其他事件）；池线程执行完毕后持
+ * conn.mu 恢复本协程——恢复纪律与 reactor 相同，冲刷 / epoll_ctl
+ * 内联运行（跨线程发起均安全）。闭包经 shared_from_this 持连接强
+ * 引用：handler 执行期连接寿命由引用计数保证（请求视图指向 rbuf；
+ * 挂起期间无人写入 rbuf——读只发生在协程内）。恢复后协程不再访问
+ * e（引擎此时可能已销毁——停机宽限超期路径）。
+ */
+task<void> serve_conn(engine& e, conn& c) {
+    for (;;) {
+        co_await c.read_ev;
+        if (c.closing) co_return;
+
         const ssize_t n = ::recv(c.fd, c.rbuf, sizeof c.rbuf, 0);
-        if (n > 0) {
-            c.last_active = std::chrono::steady_clock::now();
-            const bool close = c.session.on_bytes(
-                {c.rbuf, std::size_t(n)}, c.pending, e.stopping->load());
-            if (!flush(e, c)) { close_conn(e, c); return; }
-            if (close) {
-                c.close_after = true;                 // 冲刷完 pending 再关
-                if (c.pending.empty()) close_conn(e, c);
-                return;
-            }
-            continue;
+        if (n == 0) { close_conn(e, c); co_return; }          // 对端关闭
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;   // 虚唤醒
+            close_conn(e, c);
+            co_return;
         }
-        if (n == 0) { close_conn(e, c); return; }        // 对端关闭
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-        close_conn(e, c);
-        return;
+        c.last_active = std::chrono::steady_clock::now();
+
+        bool close = false;
+        if (e.ex) {
+            http_session::offload_ctx oc{e.ex, c.shared_from_this(), &c.mu};
+            close = co_await c.session.on_bytes_ex(
+                oc, {c.rbuf, std::size_t(n)}, c.pending, e.stopping->load());
+        } else {
+            close = c.session.on_bytes(
+                {c.rbuf, std::size_t(n)}, c.pending, e.stopping->load());
+        }
+        if (c.closing) co_return;      // offload 期间被 sweep 关闭
+
+        if (!flush(e, c)) { close_conn(e, c); co_return; }
+        if (close) {
+            c.close_after = true;              // 冲刷完 pending 再关（写就绪收尾）
+            if (c.pending.empty()) { close_conn(e, c); co_return; }
+            co_return;
+        }
     }
 }
 
-void on_writable(engine& e, conn& c) {
-    if (!flush(e, c)) { close_conn(e, c); return; }
-    if (c.close_after && c.pending.empty()) close_conn(e, c);
+void sweep(engine& e) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool stopping = e.stopping->load();
+    for (auto it = e.conns.begin(); it != e.conns.end();) {
+        conn& c = *it->second;
+        bool dead = false;
+        {
+            std::lock_guard cl(c.mu);          // 协程可能在池线程运行
+            if (c.closing) {
+                dead = true;
+            } else if (stopping) {
+                // 停机排空：无在途请求的连接（空闲 keep-alive）立即关闭；
+                // 有在途请求（含 handler 在执行器上）的保留，处理完由
+                // 会话路径关闭
+                if (c.pending.empty() && !c.want_write && !c.session.pending()) {
+                    close_conn(e, c);
+                    dead = true;
+                }
+            } else if (now - c.last_active > kIdleTimeout
+                       || (c.session.pending()
+                           && now - c.request_start > kRequestDeadline)
+                       || (c.want_write && now - c.write_started
+                               > std::chrono::milliseconds(e.send_timeout_ms))) {
+                close_conn(e, c);
+                dead = true;
+            } else if (!c.session.pending()) {
+                c.request_start = now;
+            }
+        }
+        it = dead ? e.conns.erase(it) : std::next(it);
+    }
 }
 
 void on_accept(engine& e) {
@@ -171,7 +261,7 @@ void on_accept(engine& e) {
             ::close(fd);
             continue;
         }
-        auto c = std::make_unique<conn>(fd, *e.routes, e.handler_timeout_ms);
+        auto c = std::make_shared<conn>(fd, *e.routes, e.handler_timeout_ms, e.stats);
         epoll_event ev{};
         ev.events = EPOLLIN | EPOLLRDHUP;
         ev.data.fd = fd;
@@ -179,41 +269,14 @@ void on_accept(engine& e) {
             ::close(fd);
             continue;
         }
-        e.conns.emplace(fd, std::move(c));
-        if (e.stats.active_conns) e.stats.active_conns->fetch_add(1);
         if (e.stats.accepted_conns) e.stats.accepted_conns->fetch_add(1);
+        conn& rc = *c;
+        e.conns.emplace(fd, std::move(c));
+        rc.serve = serve_conn(e, rc);      // 惰性 task：start 后挂起于读等待
+        rc.serve.start();
     }
 }
 
-void sweep(engine& e) {
-    const auto now = std::chrono::steady_clock::now();
-    const bool stopping = e.stopping->load();
-    for (auto it = e.conns.begin(); it != e.conns.end();) {
-        conn& c = *it->second;
-        if (c.closing) { it = e.conns.erase(it); continue; }
-        if (stopping) {
-            // 停机排空：无在途请求的连接（空闲 keep-alive）立即关闭；
-            // 有在途请求的保留，处理完由会话路径关闭
-            if (c.pending.empty() && !c.want_write && !c.session.pending()) {
-                close_conn(e, c);
-                it = e.conns.erase(it);
-                continue;
-            }
-            ++it;
-            continue;
-        }
-        if (now - c.last_active > kIdleTimeout
-            || (c.session.pending() && now - c.request_start > kRequestDeadline)
-            || (c.want_write && now - c.write_started
-                    > std::chrono::milliseconds(e.send_timeout_ms))) {
-            close_conn(e, c);
-            it = e.conns.erase(it);
-            continue;
-        }
-        if (!c.session.pending()) c.request_start = now;
-        ++it;
-    }
-}
 
 int create_listen(unsigned short port, unsigned short& bound) {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -245,6 +308,7 @@ backend_handle epoll_create(router& r, const backend_start& start) {
     e->handler_timeout_ms = start.handler_timeout_ms;
     e->shutdown_grace_ms = start.shutdown_grace_ms;
     e->stats = start.stats;
+    e->ex = start.offload;        // handler 执行器（空 = IO 线程内联）
 
     unsigned short bound = 0;
     e->listen_fd = create_listen(start.port, bound);
@@ -295,9 +359,22 @@ int epoll_run(backend_handle h, std::atomic<bool>& stopping) {
             auto it = e.conns.find(fd);
             if (it == e.conns.end()) continue;
             conn& c = *it->second;
-            if (evs & (EPOLLERR | EPOLLHUP)) { close_conn(e, c); continue; }
-            if (evs & EPOLLOUT) on_writable(e, c);
-            if (!c.closing && (evs & (EPOLLIN | EPOLLRDHUP))) on_readable(e, c);
+            {
+                // 恢复者持锁纪律：set() 同步恢复协程，协程内联运行
+                // 时不重复加 conn 锁（调用方已持有）
+                std::lock_guard cl(c.mu);
+                if (evs & (EPOLLERR | EPOLLHUP)) {
+                    close_conn(e, c);
+                } else {
+                    if (evs & EPOLLOUT) {
+                        if (!flush(e, c)) close_conn(e, c);
+                        else if (c.close_after && c.pending.empty())
+                            close_conn(e, c);
+                    }
+                    if (!c.closing && (evs & (EPOLLIN | EPOLLRDHUP)))
+                        c.read_ev.set();
+                }
+            }
             if (c.closing) e.conns.erase(it);
         }
         const auto now = std::chrono::steady_clock::now();
@@ -308,8 +385,9 @@ int epoll_run(backend_handle h, std::atomic<bool>& stopping) {
     }
 
     for (auto& [fd, c] : e.conns) {
-        if (fd >= 0) ::close(fd);
+        if (c->fd >= 0) ::close(c->fd);
         c->fd = -1;
+        c->closing = true;        // 终局：通知可能挂起于执行器的协程（若在飞）
     }
     e.conns.clear();
     if (e.wake_fd >= 0) ::close(e.wake_fd);

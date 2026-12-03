@@ -389,11 +389,18 @@ int main(int argc, char** argv) {
 
     // ── 纯服务模式：独立进程起服务（与 Java 对等：客户端在另一进程）──
     if (serve_port != 0) {
-        server srv(serve_port, workers, use_iocp ? server_io::iocp : server_io::threads);
+        // CBOOT_BENCH_INLINE=1 → offload 关闭（A/B 对拍执行模型吞吐代价）
+        server_config sc;
+        sc.port = serve_port;
+        sc.workers = workers;
+        sc.io = use_iocp ? server_io::iocp : server_io::threads;
+        if (std::getenv("CBOOT_BENCH_INLINE") != nullptr) sc.offload_workers = 0;
+        server srv(sc);
         BenchApi api;
         srv.mount(api);
-        std::println("serve mode: port={} backend={} workers={}", serve_port,
-                     use_iocp ? "iocp" : "threads", workers);
+        std::println("serve mode: port={} backend={} workers={} offload={}",
+                     serve_port, use_iocp ? "iocp" : "threads", workers,
+                     sc.offload_workers == 0 ? "inline" : "on");
         std::fflush(nullptr);
         return srv.run();
     }

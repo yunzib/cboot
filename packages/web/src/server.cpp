@@ -24,6 +24,7 @@ module;
 module cboot.web.server;
 
 import std;
+import cboot.async;
 import cboot.web.http;
 import cboot.web.routing;
 import cboot.web.session;      // 传输无关会话（IOCP 后端共用）
@@ -51,6 +52,10 @@ int server::run() {
         const detail::backend_ops* ops = detail::backend_for(io_);
         if (!ops)
             throw std::runtime_error("cboot.web: unknown io backend");
+        // handler 执行器（IO 线程与业务执行分离；0 = 内联旧行为，线程后
+        // 端每连接独立线程天然隔离不经此路径）
+        if (offload_workers_ != 0)
+            offload_ = std::make_unique<executor>(offload_workers_);
         detail::backend_start start;
         start.port = port_;
         start.workers = worker_count_;
@@ -58,6 +63,7 @@ int server::run() {
         start.handler_timeout_ms = handler_timeout_ms_;
         start.shutdown_grace_ms = shutdown_grace_ms_;
         start.stats = {&active_conns_, &accepted_conns_};
+        start.offload = offload_.get();       // 空 = 引擎内联 dispatch
         detail::backend_handle h = ops->create(router_, start);
         if (!h.engine) {
             if (io_ == server_io::epoll)

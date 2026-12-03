@@ -1,6 +1,7 @@
 export module cboot.web.session;
 
 import std;
+import cboot.async;
 import cboot.web.http;
 import cboot.web.parser;
 import cboot.web.routing;
@@ -142,6 +143,94 @@ public:
 
     /** @brief 已处理请求数 */
     std::size_t served() const { return served_; }
+
+    /**
+     * @brief offload 上下文（连接后端构造；ex 为空时行为退化为同步）
+     *
+     * - ex：handler 执行器（IO 线程与业务执行分离）
+     * - keepalive：闭包持有至协程恢复完成——保证请求视图（指向连接读
+     *   缓冲）与 resume_mu 存活；连接后端传 shared_ptr（引用计数即寿命）
+     * - resume_mu：恢复协程前持有的连接锁（与 IO 完成回调同款串行化）
+     */
+    struct offload_ctx {
+        executor* ex = nullptr;
+        std::shared_ptr<void> keepalive;
+        std::mutex* resume_mu = nullptr;
+    };
+
+    /**
+     * @brief 协程入口 — ex 非空时 handler 在执行器线程运行
+     *
+     * 与同步 on_bytes 共享解析 / 超时 / keep-alive 语义：
+     *   - ex 为空：dispatch 内联执行，本协程永不挂起（调用方可 sync_wait
+     *     或直接 co_await——挂起语义与 on_bytes 完全一致）
+     *   - ex 非空：dispatch 经 schedule 投递，协程挂起直至池线程持
+     *     resume_mu 恢复（协程随线程迁移——超时判定与响应序列化在池
+     *     线程上进行，写发起随之，无需跳回 IO 线程）
+     *
+     * 504 预算口径：请求开始（含执行器排队）至 handler 返回。
+     * 请求视图有效期：job 在池线程读取（keepalive 保活），consume 在
+     * 恢复后执行——与同步路径同构。
+     */
+    task<bool> on_bytes_ex(const offload_ctx& oc, std::string_view data,
+                           std::string& out, bool stopping) {
+        parser_.feed(data);
+        parsed_request rq;
+        while (true) {
+            switch (parser_.next(rq)) {
+            case request_parser::result::need_more:
+                co_return false;
+            case request_parser::result::error:
+                http_append_response(out,
+                    connector_error(400, "bad_request", "bad request"), false);
+                co_return true;
+            case request_parser::result::too_large:
+                http_append_response(out,
+                    connector_error(413, "payload_too_large",
+                                    "payload too large"), false);
+                co_return true;
+            case request_parser::result::complete:
+                break;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            Response resp;
+            if (oc.ex) {
+                try {
+                    co_await oc.ex->schedule(
+                        [this, &rq, &resp] {
+                            resp = router_.dispatch(rq.method, rq.target,
+                                                    rq.body, rq.headers);
+                        },
+                        oc.keepalive, oc.resume_mu);
+                } catch (const std::exception& e) {
+                    resp = connector_error(500, "internal", e.what());
+                } catch (...) {
+                    resp = connector_error(500, "internal", "internal error");
+                }
+            } else {
+                try {
+                    resp = router_.dispatch(rq.method, rq.target, rq.body,
+                                            rq.headers);
+                } catch (const std::exception& e) {
+                    resp = connector_error(500, "internal", e.what());
+                } catch (...) {
+                    resp = connector_error(500, "internal", "internal error");
+                }
+            }
+            parser_.consume(rq.consumed);    // 视图有效期至此结束
+            if (handler_timeout_ms_ != 0) {
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (static_cast<std::size_t>(ms) > handler_timeout_ms_)
+                    resp = connector_error(504, "gateway_timeout",
+                                           "gateway timeout (handler budget)");
+            }
+            const bool keep = rq.keep_alive && !stopping
+                           && ++served_ < max_requests_per_connection;
+            http_append_response(out, resp, keep);
+            if (!keep) co_return true;
+        }
+    }
 
 private:
     request_parser parser_;

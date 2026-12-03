@@ -46,7 +46,7 @@ constexpr auto kSweepInterval = std::chrono::milliseconds(250);
 constexpr auto kIdleTimeout = std::chrono::milliseconds(15'000);
 constexpr auto kRequestDeadline = std::chrono::milliseconds(30'000);
 
-struct conn {
+struct conn : std::enable_shared_from_this<conn> {
     conn(SOCKET s, const router& r, std::size_t handler_timeout_ms,
          backend_stats st)
         : sock(s), session(r, handler_timeout_ms), stats(st) {
@@ -97,9 +97,11 @@ struct engine {
     backend_stats stats;                    // 连接计数回填（观测）
     std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限（0 = 立即关闭）
     std::chrono::steady_clock::time_point stop_time{};   // stop 时刻（排空计时锚点）
+    executor* ex = nullptr;          // handler 执行器（空 = 内联 dispatch）
 
     std::mutex mu;                                  // 保护 conns
-    std::vector<std::unique_ptr<conn>> conns;
+    std::vector<std::shared_ptr<conn>> conns;       // 共享所有权：offload 闭包在
+                                                    // handler 执行期持连接强引用
 
     // 单次只挂一个 AcceptEx；accept_mu 串行化 worker 与 sweeper 的重挂
     std::mutex accept_mu;
@@ -237,7 +239,7 @@ void on_accept(engine& e, BOOL ok) {
         }
     }
 
-    auto c = std::make_unique<conn>(e.asock, *e.routes, e.handler_timeout_ms,
+    auto c = std::make_shared<conn>(e.asock, *e.routes, e.handler_timeout_ms,
                                     e.stats);
     e.asock = INVALID_SOCKET;
     if (::CreateIoCompletionPort(reinterpret_cast<HANDLE>(c->sock), e.iocp,
@@ -291,6 +293,14 @@ void on_write_complete(conn& c, DWORD bytes, BOOL ok) {
  *
  * 与完成端口协作：worker 在锁内置结果 + set() 同步恢复本协程；
  * 协程内联运行时不重复加 conn 锁（调用方已持有）。
+ *
+ * offload（e.ex 非空）：handler 经 schedule 投递到执行器线程，协程挂起
+ * （worker 释放 conn 锁继续处理其他完成包）；池线程执行完毕后持
+ * conn.mu 恢复本协程——恢复纪律与 worker 相同，序列化 / start_write /
+ * post_read 内联运行（overlapped 投递跨线程合法）。闭包经 weak_from_this
+ * 持连接强引用：handler 执行期连接寿命由引用计数保证（请求视图指向
+ * rbuf；挂起期间无 read 投递，rbuf 无人写入）。恢复后协程不再访问 e
+ * （引擎此时可能已销毁——停机宽限超期路径）。
  */
 task<void> serve_conn(engine& e, conn& c) {
     for (;;) {
@@ -299,8 +309,15 @@ task<void> serve_conn(engine& e, conn& c) {
         if (!c.read_ok || c.read_bytes == 0) { close_conn(c); co_return; }
 
         c.last_active = std::chrono::steady_clock::now();
-        const bool close = c.session.on_bytes({c.rbuf, c.read_bytes}, c.pending,
-                                              e.stopping->load());
+        bool close = false;
+        if (e.ex) {
+            http_session::offload_ctx oc{e.ex, c.weak_from_this().lock(), &c.mu};
+            close = co_await c.session.on_bytes_ex(
+                oc, {c.rbuf, c.read_bytes}, c.pending, e.stopping->load());
+        } else {
+            close = c.session.on_bytes({c.rbuf, c.read_bytes}, c.pending,
+                                       e.stopping->load());
+        }
 
         // 异步写：未在写则立即启动；正在写则 pending 累积，由写完成续写
         if (!c.pending.empty() && !c.writing) start_write(c);
@@ -318,8 +335,10 @@ task<void> serve_conn(engine& e, conn& c) {
 
 /** @brief 清理已关闭且无在途 op、协程已结束的连接（engine.mu 保护） */
 void reap(engine& e) {
-    std::erase_if(e.conns, [](const std::unique_ptr<conn>& p) {
+    std::erase_if(e.conns, [](const std::shared_ptr<conn>& p) {
         std::lock_guard cl(p->mu);
+        // 协程挂起在 handler 上（serve 未完成）→ 不回收：闭包持强引用，
+        // 引擎侧释放后连接由闭包续命至恢复完成
         return p->closing && p->inflight == 0 && p->serve.done();
     });
 }
@@ -401,14 +420,15 @@ void worker_loop(engine& e) {
     }
 }
 
-/** @brief 停机收尾（worker 全部退出后调用，无并发） */
+/** @brief 停机收尾（worker 全部退出后调用；在飞 handler 的连接由
+ *  offload 闭包的强引用续命——恢复路径对已关 socket 为安全 no-op） */
 void close_all(engine& e) {
     std::lock_guard el(e.mu);
     for (auto& p : e.conns) {
         if (p->sock != INVALID_SOCKET) ::closesocket(p->sock);
         p->sock = INVALID_SOCKET;
     }
-    e.conns.clear();
+    e.conns.clear();    // 引擎侧引用释放；闭包持有者到期自行析构
     if (e.asock != INVALID_SOCKET) ::closesocket(e.asock);
     e.asock = INVALID_SOCKET;
     SOCKET ls = e.listen_sock;
@@ -427,6 +447,7 @@ backend_handle iocp_create(router& r, const backend_start& start) {
     e->handler_timeout_ms = start.handler_timeout_ms;
     e->shutdown_grace_ms = start.shutdown_grace_ms;
     e->stats = start.stats;
+    e->ex = start.offload;      // handler 执行器（空 = IO 线程内联）
     std::size_t n = start.workers;
     if (n == 0) n = std::max<std::size_t>(1, std::thread::hardware_concurrency());
     e->worker_count = std::min(n, kMaxWorkers);

@@ -2,6 +2,26 @@
 
 # 0.2.0 — 2026-12-03
 
+### 新增（执行模型：handler offload）
+- 业务执行器 `cboot.async::executor`：固定线程池（Vyukov MPMC 有界环 +
+  spin-then-block + 溢出队列），`schedule(job, keepalive, resume_mu)` 返回
+  可 co_await 的 task——job 在池线程执行、完毕后**持连接锁**恢复等待协程
+  （协程随线程迁移，响应序列化与写发起在池线程上进行）；`drain` /
+  `shutdown` / `inflight` 观测。
+- IO 线程与业务执行分离：新配置 `server.offload_workers`（缺省 0 =
+  内联 dispatch 旧行为；N = 固定池；仅 iocp/epoll 后端生效，threads
+  后端每连接独立线程恒内联）。**缺省内联是实测取舍**：offload 使
+  流水线吞吐下降约 40%（同机对拍 2.3–2.6M → 1.3–1.5M req/s，见
+  `docs/性能测试.md` §5.3）——存在慢 handler 的服务显式开启换隔离性，
+  池建议 = `server.workers`（池小于它时池即吞吐上限）。
+  停机排空与执行器联动：stop 序列先 `executor::drain(grace)` 等在飞
+  handler 完毕。验收：`offload_smoke` / `offload_iocp_smoke`（慢 handler
+  执行中，并发快请求 <300ms 返回；旧模型下排队等满 1s）。
+- epoll 后端重写为 reactor + 每连接协程（与 IOCP 后端同构）：就绪事件
+  持 conn.mu 唤醒连接协程（"恢复者持锁"纪律全仓库统一），offload /
+  停机排空 / 会话层全部复用；连接寿命由 shared_ptr + offload 闭包强
+  引用保证。Linux 分支经桩头语法级编译验证，运行级验证随 P2-1b。
+
 ### 变更（内部重构，外部行为与配置不变）
 - web 传输后端接口统一收口：`detail` 层 `iocp_handle` / `epoll_handle`
   两套平行句柄归一为 `backend_handle` + `backend_ops` 函数表

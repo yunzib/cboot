@@ -200,6 +200,11 @@ public:
             body += "# TYPE cboot_web_connections_accepted_total counter\n";
             body += "cboot_web_connections_accepted_total "
                     + std::to_string(srv_->accepted_connections()) + "\n";
+            if (srv_->offload_enabled()) {   // 执行器观测（池积压 = 业务变慢告警）
+                body += "# TYPE cboot_web_offload_inflight gauge\n";
+                body += "cboot_web_offload_inflight "
+                        + std::to_string(srv_->offload_inflight()) + "\n";
+            }
         }
 
         Response r;
@@ -463,6 +468,14 @@ struct boot_runner<type_list<Ts...>, type_list<Hs...>, type_list<Ls...>> {
             }
             if (auto v = cfg->get_expanded("server.shutdown_grace_ms")) {
                 try { sc.shutdown_grace_ms = std::stoul(std::string(*v)); } catch (...) {}
+            }
+            // handler 执行器线程数："auto"（缺省，硬件并发）/"0"（内联）/"N"
+            if (auto v = cfg->get_expanded("server.offload_workers")) {
+                const std::string s(*v);
+                if (s == "auto" || s == "AUTO") { /* 缺省即 auto */ }
+                else {
+                    try { sc.offload_workers = std::stoul(s); } catch (...) {}
+                }
             }
         }
         // 全局错误层：registry 与 handler 先于 server 构造，保证生命周期覆盖 run。
