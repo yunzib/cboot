@@ -2,6 +2,18 @@
 
 # 0.2.1 — 2026-12-04
 
+### 新增（日志异步 sink）
+- `logging::async_sink`：有界队列 + 后台写线程——`write` 仅入队
+  （契约：line 是视图，入队即复制），队列满丢弃并计数（`dropped()`），
+  调用方永不阻塞，IO 线程不被慢输出（file / 网络 sink）拖住；`flush`
+  等待已入队条目全部写出（2s 有界超时，backend 卡死不无限挂起调用方）。
+- 停机序列（线程池停机同款纪律）：置位 → notify → 排空队列 →
+  backend flush → join——已入队未写出的条目在退出前全部落给 backend；
+  单写线程消费，顺序保持。
+- 配置键 `log.async`（默认 false）/ `log.async_capacity`（默认 8192）：
+  `log_component` 装配时每个 backend（console / file）各自包一层
+  async_sink，慢输出互不拖累。
+
 ### 新增（请求体上限可配置）
 - `server.body_limit`：单请求 body 上限（字节）从固定 1 MB 改为配置项，
   超出 → 413 并关闭连接；`0 = 不限`。Content-Length 声明检查与

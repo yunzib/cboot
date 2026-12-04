@@ -3,7 +3,8 @@
  * @brief 日志门面/配置冒烟测试
  *
  * 覆盖：级别过滤、命名 logger 覆盖、text/JSON、MDC、file/rolling sink、
- * LogProps/LogSetup 装配。
+ * LogProps/LogSetup 装配、async_sink（flush 收敛 / 队列满丢弃不变式 /
+ * 顺序保持 / 析构停机排空 / log.async 装配）。
  */
 import cboot.log;
 import cboot.log.component;
@@ -129,6 +130,59 @@ int main() {
 
         const auto content = read_file(temp / "configured.log");
         if (!contains(content, "\"msg\":\"configured ok\"")) return 14;
+    }
+
+    // ── async_sink：flush 收敛 / 顺序保持 / 队列满丢弃不变式 ───────────
+    {
+        auto backend = std::make_shared<memory_sink>();
+        logging::async_sink as(backend, 4);
+        for (int i = 0; i < 100; ++i)
+            as.write(logging::level::info, "m" + std::to_string(i));
+        as.flush();                            // 等已入队的全部写出
+
+        const std::size_t kept = backend->lines.size();
+        if (kept == 0 || kept > 100) return 15;
+        if (as.dropped() != 100 - kept) return 16;   // 不变式：入队 + 丢弃 = 总数
+        for (std::size_t i = 0; i < kept; ++i)       // 单写线程顺序保持
+            if (!contains(backend->lines[i].second,
+                          "m" + std::to_string(i)))
+                return 17;
+    }                                          // 析构停机（上段已 flush）
+
+    // ── async_sink：不显式 flush，析构排空全部已入队条目 ───────────────
+    {
+        auto backend = std::make_shared<memory_sink>();
+        {
+            logging::async_sink as(backend, 1024);
+            for (int i = 0; i < 100; ++i)
+                as.write(logging::level::warn, "n" + std::to_string(i));
+        }                                      // 析构：置位 → notify → 排空 → flush → join
+        if (backend->lines.size() != 100) return 18;
+        if (!contains(backend->lines.back().second, "n99")) return 19;
+    }
+
+    // ── LogSetup：log.async = true 装配（行为级：flush 后落盘）────────
+    {
+        logging::clear_sinks();
+        logging::LogProps props;
+        props.level = "info";
+        props.format = "text";
+        props.pattern = "%msg%n";
+        props.output = "file";
+        props.file = (temp / "async.log").string();
+        props.async = true;
+        props.async_capacity = 64;
+
+        logging::LogSetup setup(props);
+        setup.configure();
+        for (int i = 0; i < 20; ++i)
+            logging::get("async").info("async line {}", i);
+        logging::flush();                      // 全局 flush → async_sink::flush
+        setup.shutdown();
+
+        const auto content = read_file(temp / "async.log");
+        if (!contains(content, "async line 0")) return 20;
+        if (!contains(content, "async line 19")) return 21;
     }
 
     logging::clear_sinks();

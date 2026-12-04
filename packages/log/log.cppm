@@ -157,6 +157,109 @@ private:
     std::unique_ptr<impl> impl_;
 };
 
+/**
+ * @brief 异步包装 sink：有界队列 + 后台写线程
+ *
+ * `write` 仅入队（契约：line 是视图，入队即复制为 std::string）；队列满
+ * 丢弃并计数，调用方永不阻塞——IO 线程不被慢输出（file / 网络 sink）
+ * 拖住。`flush` 等待已入队条目全部写出（有界超时，backend 卡死时不无限
+ * 挂起调用方）；丢弃的条目不参与等待。析构执行停机序列（线程池停机
+ * 同款纪律）：置位 → notify → 排空队列 → backend flush → join，
+ * 已入队未写出的条目在退出前全部落给 backend。
+ */
+class async_sink final : public sink {
+public:
+    /** @brief capacity = 队列上限（0 按 1 处理）；backend 生命周期由本类持有 */
+    explicit async_sink(std::shared_ptr<sink> backend,
+                        std::size_t capacity = 8192)
+        : backend_(std::move(backend)),
+          capacity_(capacity == 0 ? 1 : capacity),
+          worker_([this] { drain(); }) {}
+
+    ~async_sink() override {
+        {
+            std::lock_guard lk(mu_);
+            stopped_ = true;
+        }
+        cv_push_.notify_all();
+        worker_.join();
+    }
+
+    void write(level lv, std::string_view line) override {
+        {
+            std::lock_guard lk(mu_);
+            if (stopped_) return;              // 停机后静默丢弃（不崩溃）
+            if (queue_.size() >= capacity_) {
+                dropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            queue_.push_back(entry{lv, std::string(line), ++enqueued_});
+        }
+        cv_push_.notify_one();
+    }
+
+    /** @brief 等待已入队条目全部写出（丢弃不计入等待） */
+    void flush() override {
+        std::uint64_t target;
+        {
+            std::lock_guard lk(mu_);
+            target = enqueued_;
+        }
+        std::unique_lock lk(mu_);
+        // 有界超时：backend 永久卡死时不无限挂起调用方
+        cv_done_.wait_for(lk, std::chrono::seconds(2),
+                          [&] { return processed_ >= target; });
+    }
+
+    /** @brief 队列满被丢弃的条目数（观测） */
+    std::size_t dropped() const noexcept {
+        return dropped_.load(std::memory_order_relaxed);
+    }
+
+private:
+    struct entry {
+        level lv;
+        std::string line;
+        std::uint64_t seq;                     // 单调序号（flush 收敛用）
+    };
+
+    void drain() {
+        std::vector<entry> batch;
+        for (;;) {
+            {
+                std::unique_lock lk(mu_);
+                cv_push_.wait(lk,
+                              [&] { return stopped_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    backend_->flush();         // 排空后落盘再退出
+                    return;
+                }
+                batch.assign(std::make_move_iterator(queue_.begin()),
+                             std::make_move_iterator(queue_.end()));
+                queue_.clear();
+            }
+            for (const auto& e : batch) backend_->write(e.lv, e.line);
+            {
+                std::lock_guard lk(mu_);
+                processed_ = batch.back().seq;
+            }
+            cv_done_.notify_all();
+        }
+    }
+
+    std::shared_ptr<sink> backend_;
+    std::size_t capacity_;
+    std::mutex mu_;
+    std::condition_variable cv_push_;          // 队列有数据 / 停机
+    std::condition_variable cv_done_;          // flush 等待 processed 推进
+    std::deque<entry> queue_;
+    std::uint64_t enqueued_ = 0;               // 入队侧序号（锁内）
+    std::uint64_t processed_ = 0;              // 已写出的最大 seq（锁内）
+    std::atomic<std::size_t> dropped_{0};      // 无锁观测
+    bool stopped_ = false;
+    std::thread worker_;                       // 须最后声明（依赖前述成员）
+};
+
 /** @brief 线程本地日志上下文（对标 MDC） */
 namespace context {
 
