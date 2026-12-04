@@ -20,6 +20,7 @@
       "GET:/",
       "GET:/index.html",
       "GET:/health",
+      "GET:/openapi.json",
       "OPTIONS:/**"
     ],
     "protected_paths": [

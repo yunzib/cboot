@@ -31,6 +31,7 @@ endif()
 find_package(cboot REQUIRED)
 find_package(cboot.auth REQUIRED)
 find_package(cboot.auth.postgres REQUIRED)
+find_package(cboot.openapi REQUIRED)
 find_package(cboot.orm.postgres REQUIRED)
 
 # 密码哈希用 OpenSSL::Crypto；MinGW 编译器自带的 opt 目录优先。
@@ -76,6 +77,7 @@ target_link_libraries(cboot_example_todo PRIVATE
     cboot::core
     cboot::log
     cboot::meta
+    cboot::openapi
     cboot::validation
     cboot::web
     cboot::orm_postgres
