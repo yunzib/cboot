@@ -47,6 +47,17 @@
   → 400 并关闭连接；重复 `Content-Length` 值不同 → 400；
   `Transfer-Encoding` 不含 chunked（如 gzip）→ 400。
 
+### 新增（CSRF 防护）
+- Cookie 传输认证的 CSRF double-submit 防护，随 `token_cookie` 配置
+  自动生效：登录时随 token cookie 下发 `csrf_cookie`（默认
+  `cboot_csrf`，随机值、非 HttpOnly——前端读取后放 `X-CSRF-Token` 头），
+  logout 成对清除（`Max-Age=0`）。
+- `AuthGuard` 对经 Cookie 传输认证的写方法（POST/PUT/DELETE/PATCH）
+  要求 `X-CSRF-Token` 头与 cookie 值一致（常量时间比较），不一致 →
+  `403 auth.csrf`，检查在 RBAC 之前（不泄露角色信息）；`Authorization`
+  头传输（浏览器不自动携带自定义头，天然免疫）、幂等方法 GET/HEAD/
+  OPTIONS、public 路由不检查；`csrf_cookie` 置空关闭。
+
 ### 新增（OpenAPI 文档组件）
 - 契约组件 `cboot.openapi`：启动期（全部 bean 构造后）编译期扫描
   控制器路由注解与 DTO 反射，生成 OpenAPI 3.0 文档，经内置端点

@@ -87,6 +87,16 @@ std::string_view trim(std::string_view s) {
     return s;
 }
 
+/** @brief 常量时间字符串比较（CSRF token 比对防 timing 泄漏） */
+bool constant_time_equal(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        diff |= static_cast<unsigned char>(a[i])
+              ^ static_cast<unsigned char>(b[i]);
+    return diff == 0;
+}
+
 /** @brief 读取 Cookie 值；未命中 nullopt（值不 URL 解码） */
 std::optional<std::string_view> cookie_value(const Request& request,
                                              std::string_view name) {
@@ -353,10 +363,9 @@ void AuthService::kickout(std::string_view subject) {
     store_.revoke_subject(subject);
 }
 
-void AuthService::set_cookie(Response& response, std::string_view value,
-                             std::int64_t max_age) const {
-    if (props_.token_cookie.empty()) return;
-
+void AuthService::write_cookie(Response& response, std::string_view name,
+                               std::string_view value, std::int64_t max_age,
+                               bool http_only) const {
     const std::string_view path =
         props_.cookie_path.empty() ? std::string_view("/")
                                    : std::string_view(props_.cookie_path);
@@ -365,31 +374,46 @@ void AuthService::set_cookie(Response& response, std::string_view value,
                                         : std::string_view(props_.cookie_same_site);
 
     std::string v;
-    v.reserve(props_.token_cookie.size() + value.size() + path.size()
-              + same_site.size() + 48);
-    v += props_.token_cookie;
+    v.reserve(name.size() + value.size() + path.size() + same_site.size() + 48);
+    v += name;
     v += '=';
     v += value;
     v += "; Path=";
     v += path;
     v += "; Max-Age=";
     v += std::to_string(max_age);
-    if (props_.cookie_http_only) v += "; HttpOnly";
+    if (http_only) v += "; HttpOnly";
     if (props_.cookie_secure) v += "; Secure";
     v += "; SameSite=";
     v += same_site;
     response.header("Set-Cookie", std::move(v));
 }
 
+void AuthService::set_cookie(Response& response, std::string_view value,
+                             std::int64_t max_age) const {
+    if (props_.token_cookie.empty()) return;
+    write_cookie(response, props_.token_cookie, value, max_age,
+                 props_.cookie_http_only);
+}
+
 void AuthService::attach_cookie(Response& response,
                                 std::string_view token) const {
+    if (props_.token_cookie.empty()) return;
     const std::int64_t max_age =
         props_.timeout_s > 0 ? props_.timeout_s : 7200;
     set_cookie(response, token, max_age);
+    // CSRF double-submit：同周期下发随机校验值；非 HttpOnly——前端
+    // JS 读取后放 X-CSRF-Token 头（攻击者跨站读不到 cookie，无法伪造头）
+    if (!props_.csrf_cookie.empty())
+        write_cookie(response, props_.csrf_cookie, new_token(), max_age,
+                     /*http_only=*/false);
 }
 
 void AuthService::clear_cookie(Response& response) const {
+    if (props_.token_cookie.empty()) return;
     set_cookie(response, {}, 0);
+    if (!props_.csrf_cookie.empty())
+        write_cookie(response, props_.csrf_cookie, {}, 0, /*http_only=*/false);
 }
 
 // ==================== AuthGuard ====================
@@ -458,6 +482,24 @@ bool AuthGuard::allows(const web::route_info& route, const session& s) const {
     return true;
 }
 
+/**
+ * @brief CSRF double-submit 校验（只拦真正有风险的请求形态）
+ *
+ * 放行：未启用（csrf_cookie/token_cookie 置空）、Bearer 头传输
+ * （浏览器不自动携带自定义头，天然免疫）、幂等方法 GET/HEAD/OPTIONS。
+ * 其余要求 X-CSRF-Token 头与 csrf_cookie 值常量时间一致。
+ */
+bool AuthGuard::csrf_ok(const web::request_context& ctx) const {
+    if (props_.csrf_cookie.empty() || props_.token_cookie.empty()) return true;
+    if (ctx.request.header(props_.token_header)) return true;
+    const std::string_view m = ctx.request.method;
+    if (m == "GET" || m == "HEAD" || m == "OPTIONS") return true;
+    const auto cookie = cookie_value(ctx.request, props_.csrf_cookie);
+    if (!cookie) return false;
+    const auto header = ctx.request.header("X-CSRF-Token");
+    return header && constant_time_equal(*header, *cookie);
+}
+
 Response AuthGuard::handle(web::request_context& ctx, const web::next_fn& next) {
     // 404/OPTIONS 不触发认证；OPTIONS 由 CORS/全局中间件处理。
     if (!ctx.route || ctx.request.method == "OPTIONS") return next();
@@ -483,6 +525,26 @@ Response AuthGuard::handle(web::request_context& ctx, const web::next_fn& next) 
         info.path = std::string(ctx.request.path);
         if (ctx.route) info.route_pattern = std::string(ctx.route->pattern);
         info.headers.emplace_back("WWW-Authenticate", "Bearer");
+        throw web::error(std::move(info));
+    }
+
+    // CSRF：Cookie 传输认证的写方法需 double-submit 校验（在 RBAC 之前
+    // ——无有效 CSRF 即拒绝，不泄露角色信息）
+    if (!csrf_ok(ctx)) {
+        bus_.publish(authorization_failed{
+            .subject = s->subject,
+            .method = std::string(ctx.request.method),
+            .path = std::string(ctx.request.path),
+            .reason = "csrf token missing or mismatched",
+        });
+
+        web::error_info info;
+        info.status = 403;
+        info.code = "auth.csrf";
+        info.message = "csrf token missing or mismatched";
+        info.method = std::string(ctx.request.method);
+        info.path = std::string(ctx.request.path);
+        if (ctx.route) info.route_pattern = std::string(ctx.route->pattern);
         throw web::error(std::move(info));
     }
 

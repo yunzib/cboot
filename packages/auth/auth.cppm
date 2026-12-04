@@ -52,6 +52,11 @@ struct [[=Config{"auth"}]] AuthProps {
     std::string cookie_same_site{"Lax"};
     bool cookie_secure{false};
     bool cookie_http_only{true};
+    /// CSRF double-submit cookie 名。token_cookie 非空且本项非空时启用：
+    /// 登录下发同值随机 cookie（非 HttpOnly，前端读取后放 X-CSRF-Token
+    /// 头），写方法（POST/PUT/DELETE/PATCH）经 Cookie 传输认证时要求
+    /// 头值与 cookie 值一致（Bearer 头传输天然免疫，不检查）；置空关闭。
+    std::string csrf_cookie{"cboot_csrf"};
     std::string default_policy{"protected"};
     std::vector<std::string> public_paths;
     std::vector<std::string> protected_paths;
@@ -201,16 +206,23 @@ public:
     /**
      * @brief 写入登录 Cookie（需配置 token_cookie）
      *
-     * 未配置 token_cookie 时无操作；HttpOnly/Secure/SameSite 取自 AuthProps。
+     * 未配置 token_cookie 时无操作；HttpOnly/Secure/SameSite 取自
+     * AuthProps；CSRF 启用时同时下发 csrf_cookie（随机值，非 HttpOnly，
+     * 与 token 同 Max-Age）。
      */
     void attach_cookie(Response& response, std::string_view token) const;
 
-    /** @brief 写入清除登录 Cookie 的 Set-Cookie（需配置 token_cookie） */
+    /** @brief 写入清除登录 Cookie 的 Set-Cookie（CSRF cookie 同时清除） */
     void clear_cookie(Response& response) const;
 
 private:
     void set_cookie(Response& response, std::string_view value,
                     std::int64_t max_age) const;
+
+    /** @brief 按 AuthProps 属性写单个 Set-Cookie（cookie 名/HttpOnly 可变） */
+    void write_cookie(Response& response, std::string_view name,
+                      std::string_view value, std::int64_t max_age,
+                      bool http_only) const;
 
     TokenStore& store_;
     AuthProps& props_;
@@ -443,6 +455,9 @@ struct authentication_succeeded {
  * @brief 全局认证守卫
  *
  * AuthProps 决定哪些路由公开/受保护；默认 protected。
+ * CSRF：Cookie 传输认证的写方法（POST/PUT/DELETE/PATCH）要求
+ * X-CSRF-Token 头与 csrf_cookie 一致（double-submit；Bearer 头传输
+ * 与幂等方法不检查），失败 403 auth.csrf。
  * 失败发布 authentication_failed / authorization_failed 并抛出
  * web::error（401/403），由全局 ErrorHandler 生成响应；成功发布
  * authentication_succeeded 并把 auth::session 放入 request_context。
@@ -458,6 +473,7 @@ private:
     bool is_public(const web::route_info& route) const;
     bool requires_auth(const web::route_info& route) const;
     bool allows(const web::route_info& route, const session& s) const;
+    bool csrf_ok(const web::request_context& ctx) const;
     static bool matches(std::string_view pattern, std::string_view route_pattern,
                         std::string_view method);
 

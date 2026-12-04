@@ -5,6 +5,8 @@
  * 覆盖：
  *   - AuthService login/find/logout/kickout
  *   - AuthGuard 路由策略（public / protected / default）
+ *   - CSRF double-submit（cookie 下发/清除、写方法 403、对头放行、
+ *     Bearer/幂等豁免、置空关闭）
  *   - 401、auth::session 注入、认证事件
  *   - auth_component 依赖闭包
  */
@@ -47,6 +49,11 @@ struct Api {
     [[=Get{"/api/public"}]]
     Response public_route() {
         return json_response(json::value("public"));
+    }
+
+    [[=Post{"/api/echo"}]]               // 受保护的写方法（CSRF 用例）
+    Response echo() {
+        return json_response(json::value("echo"));
     }
 
     [[=Get{"/health"}]]
@@ -241,26 +248,78 @@ int main(int argc, char**) {
     const auto both_session = service.current(both_ctx);
     if (!both_session || both_session->subject != "header-user") return 20;
 
-    // Set-Cookie 辅助
+    // Set-Cookie 辅助（token cookie + csrf cookie 两个头，分别判定）
     Response set_cookie;
     service.attach_cookie(set_cookie, cookie_token);
     bool cookie_ok = false;
-    for (const auto& [name, value] : set_cookie.headers)
-        if (name == "Set-Cookie")
-            cookie_ok = value.find("cboot_token=" + cookie_token)
-                    != std::string::npos
-                && value.find("HttpOnly") != std::string::npos
+    bool csrf_set = false;
+    std::string csrf_value;
+    for (const auto& [name, value] : set_cookie.headers) {
+        if (name != "Set-Cookie") continue;
+        if (value.find("cboot_token=" + cookie_token) != std::string::npos
+            && value.find("HttpOnly") != std::string::npos
+            && value.find("SameSite=Lax") != std::string::npos)
+            cookie_ok = true;
+        if (value.starts_with("cboot_csrf=")) {
+            csrf_set = value.find("HttpOnly") == std::string::npos
                 && value.find("SameSite=Lax") != std::string::npos;
-    if (!cookie_ok) return 21;
+            const std::size_t eq = value.find('=');
+            const std::size_t semi = value.find(';', eq);
+            csrf_value = value.substr(
+                eq + 1, semi == std::string::npos ? std::string::npos
+                                                  : semi - eq - 1);
+        }
+    }
+    if (!cookie_ok || !csrf_set || csrf_value.empty()) return 21;
 
     Response clear_cookie;
     service.clear_cookie(clear_cookie);
-    bool cleared = false;
-    for (const auto& [name, value] : clear_cookie.headers)
-        if (name == "Set-Cookie")
-            cleared = value.find("cboot_token=;") != std::string::npos
-                && value.find("Max-Age=0") != std::string::npos;
-    if (!cleared) return 22;
+    bool token_cleared = false;
+    bool csrf_cleared = false;
+    for (const auto& [name, value] : clear_cookie.headers) {
+        if (name != "Set-Cookie") continue;
+        if (value.find("cboot_token=;") != std::string::npos
+            && value.find("Max-Age=0") != std::string::npos)
+            token_cleared = true;
+        if (value.starts_with("cboot_csrf=")
+            && value.find("Max-Age=0") != std::string::npos)
+            csrf_cleared = true;
+    }
+    if (!token_cleared || !csrf_cleared) return 22;
+
+    // ── CSRF double-submit（cookie 传输写方法防护）────────────────────
+    const std::string csrf_cookies =
+        "Cookie: cboot_token=" + cookie_token + "; cboot_csrf=" + csrf_value
+        + "\r\n";
+    // 写方法无头 → 403（在 RBAC 之前拒绝）
+    if (r.dispatch("POST", "/api/echo", "", csrf_cookies).status != 403)
+        return 30;
+    // 错头 → 403
+    if (r.dispatch("POST", "/api/echo", "",
+                   csrf_cookies + "X-CSRF-Token: wrong\r\n").status != 403)
+        return 31;
+    // 对头 → 放行
+    if (r.dispatch("POST", "/api/echo", "",
+                   csrf_cookies + "X-CSRF-Token: " + csrf_value + "\r\n")
+            .status != 200)
+        return 32;
+    // 幂等方法豁免（GET 无 csrf 头）
+    if (r.dispatch("GET", "/api/me", "", csrf_cookies).status != 200)
+        return 33;
+    // Bearer 头传输免疫（浏览器不自动携带自定义头）
+    if (r.dispatch("POST", "/api/echo", "",
+                   "Authorization: Bearer " + header_token + "\r\n").status
+            != 200)
+        return 34;
+    // 缺 csrf cookie → 403
+    if (r.dispatch("POST", "/api/echo", "",
+                   "Cookie: cboot_token=" + cookie_token + "\r\n").status != 403)
+        return 35;
+    // csrf_cookie 置空关闭检查
+    props.csrf_cookie = {};
+    if (r.dispatch("POST", "/api/echo", "", csrf_cookies).status != 200)
+        return 36;
+    props.csrf_cookie = "cboot_csrf";
 
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
