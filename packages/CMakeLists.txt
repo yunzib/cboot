@@ -29,5 +29,4 @@ add_subdirectory(orm.mysql)
 add_subdirectory(jwt)
 add_subdirectory(auth)
 add_subdirectory(auth.postgres)
-
-# add_subdirectory(cache)
+add_subdirectory(cache)     # 进程内 KV 缓存（TTL + LRU，线程安全）

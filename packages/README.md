@@ -16,7 +16,8 @@
 `orm`（通用 EntityManager / DSL）、`orm.postgres`（PostgreSQL 驱动）、
 `orm.mysql`（MySQL 驱动）、`jwt`（HS256/RS256 校验）、
 `auth`（登录态核心 / AuthService / AuthGuard / RBAC）、
-`auth.memory`（进程内 TokenStore）、`auth.postgres`（PostgreSQL TokenStore）。
+`auth.memory`（进程内 TokenStore）、`auth.postgres`（PostgreSQL TokenStore）、
+`cache`（进程内 KV 缓存：TTL 惰性淘汰 + LRU 逐出，线程安全）。
 `auth_memory_component` 与 `auth_postgres_component` 二选一，提供 TokenStore。
 `core` 特殊在职责（注解/DI 容器）和依赖位置，不是其他包的父目录。
 `core` 依赖 `aop`（生命周期切面经 `aspect_chain`），`aop` 是叶子包、不反向

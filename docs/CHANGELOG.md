@@ -2,6 +2,15 @@
 
 # 0.2.1 — 2026-12-04
 
+### 新增（缓存组件）
+- 契约组件 `cboot.cache`：`cache::KVCache` 进程内 KV 缓存——put/get/
+  erase/size/clear/stats；TTL 惰性淘汰（get 命中时检查），容量上限按
+  LRU 逐出（默认 10000，`configure` 运行期调整）；value 为 std::string
+  （结构化对象经 JSON 序列化后存放）；全操作线程安全；默认不过期、
+  零配置依赖。应用经 `components = type_list<cache_component>` 选择，
+  业务 bean 构造器注入即用；独立包 `find_package(cboot.cache)`。
+  外部缓存（Redis）后续以同接口驱动组件扩展。
+
 ### 新增（流式响应 P2-10）
 - 流式响应：handler 声明 `web::response_stream&` 参数逐块下发，首次
   `write` 发头块（`Transfer-Encoding: chunked`），handler 返回后补终止块；
