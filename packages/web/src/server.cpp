@@ -35,6 +35,7 @@ import cboot.async;
 import cboot.web.http;
 import cboot.web.routing;
 import cboot.web.session;      // 传输无关会话（IOCP 后端共用）
+import cboot.web.stream;        // chunk_sink（流式响应写缝）
 
 namespace {
 
@@ -76,6 +77,26 @@ void send_all(SOCKET s, std::string_view data) {
         sent += std::size_t(n);
     }
 }
+
+/**
+ * @brief threads 后端流式写缝（P2-10）：每连接独占线程，enqueue 直接阻塞发送
+ *
+ * 阻塞写即天然背压（SO_SNDTIMEO 超时返回，buffered 恒 0 → 水位判定恒
+ * 通过）；worker 独占连接，无需加锁。
+ */
+class socket_sink final : public web::chunk_sink {
+public:
+    explicit socket_sink(SOCKET s) : s_(s) {}
+
+    void enqueue(std::string_view bytes) override {
+        send_all(s_, bytes);               // 阻塞写（慢客户端由写超时兜底）
+    }
+
+    std::size_t buffered() const override { return 0; }
+
+private:
+    SOCKET s_;
+};
 
 } // namespace
 
@@ -261,6 +282,7 @@ void server::handle_client(SOCKET c) {
     http_session session(router_, handler_timeout_ms_);
     std::string out;
     std::string buf(8192, '\0');
+    socket_sink sink(c);                   // 流式写缝（阻塞发送 = 背压）
     auto request_start = std::chrono::steady_clock::now();
 
     while (true) {
@@ -273,7 +295,7 @@ void server::handle_client(SOCKET c) {
         if (n <= 0) { detail::net_close_socket(c); return; }    // 超时/对端关闭/错误
 
         const bool close = session.on_bytes({buf.data(), std::size_t(n)}, out,
-                                            stopping_.load());
+                                            stopping_.load(), &sink);
         if (!out.empty()) {
             send_all(c, out);
             out.clear();

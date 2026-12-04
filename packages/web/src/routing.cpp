@@ -12,6 +12,7 @@ import cboot.validation;
 import cboot.web.http;
 import cboot.web.middleware;
 import cboot.web.error;
+import cboot.web.stream;
 
 namespace {
 
@@ -107,6 +108,12 @@ Response router::dispatch(std::string_view method, std::string_view target,
 
 Response router::dispatch(std::string_view method, std::string_view target,
                           std::string_view body, std::string_view headers) const {
+    return dispatch(method, target, body, headers, nullptr);
+}
+
+Response router::dispatch(std::string_view method, std::string_view target,
+                          std::string_view body, std::string_view headers,
+                          web::response_stream* stream) const {
     // 方法解析（未知方法 → 405 并给 Allow）
     const std::optional<http_method> m = method_from_name(method);
     // HEAD 按 RFC 9110 §9.3.2 与 GET 同义：映射到 GET 路由（响应 body 由
@@ -158,6 +165,7 @@ Response router::dispatch(std::string_view method, std::string_view target,
                 .body = body,
                 .headers = headers};
     web::request_context ctx(req);
+    if (stream) ctx.put(stream);   // 流式写入器注入（handler 参数 response_stream&）
     web::route_info info{};
     if (matched) {
         info = web::route_info{

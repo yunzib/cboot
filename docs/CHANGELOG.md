@@ -2,6 +2,16 @@
 
 # 0.2.1 — 2026-12-04
 
+### 新增（流式响应 P2-10）
+- 流式响应：handler 声明 `web::response_stream&` 参数逐块下发，首次
+  `write` 发头块（`Transfer-Encoding: chunked`），handler 返回后补终止块；
+  `write_event` 产出 SSE 事件（`data: ...\n\n`）；未写数据则回退为普通
+  响应。三后端接入：threads 阻塞写（天然背压）、IOCP pending + 异步写、
+  epoll pending + 尽力刷新；缓冲超 256 KB 断开（fail-loud，挂起式背压
+  待 dispatch 协程化）。流中途异常（转 4xx/5xx）→ 截断连接。
+- 新模块 `cboot.web.stream`：`response_stream`（handler 侧 API）+
+  `chunk_sink`（连接写路径抽象缝，三后端各一实现）。
+
 ### 新增（协议边缘）
 - `Expect: 100-continue`：头块已完整而 body 未到齐时先回
   `HTTP/1.1 100 Continue` interim 响应（curl 等 HTTP/1.1 客户端发

@@ -184,6 +184,17 @@ target_link_libraries(cboot_offload_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE cboot_w
 add_test(NAME offload_${CBOOT_ENGINE_SUFFIX}_smoke
          COMMAND cboot_offload_${CBOOT_ENGINE_SUFFIX}_smoke)
 
+# 流式响应（P2-10）：session 级组装 + 服务器级 chunked/SSE（线程 / 平台引擎）
+add_executable(cboot_stream_smoke web/stream_smoke.cpp)
+target_link_libraries(cboot_stream_smoke PRIVATE cboot_web)
+add_test(NAME stream_smoke COMMAND cboot_stream_smoke)
+
+add_executable(cboot_stream_${CBOOT_ENGINE_SUFFIX}_smoke web/stream_server_smoke.cpp)
+target_compile_definitions(cboot_stream_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE CBOOT_TEST_IO=1)
+target_link_libraries(cboot_stream_${CBOOT_ENGINE_SUFFIX}_smoke PRIVATE cboot_web)
+add_test(NAME stream_${CBOOT_ENGINE_SUFFIX}_smoke
+         COMMAND cboot_stream_${CBOOT_ENGINE_SUFFIX}_smoke)
+
 # ── bench：非 ctest 用例，手动运行 ──────────────────────────────────────
 add_executable(cboot_bench bench/bench.cpp)
 target_link_libraries(cboot_bench PRIVATE cboot_web)
@@ -255,4 +266,5 @@ set_tests_properties(
     handler_timeout_smoke handler_timeout_${CBOOT_ENGINE_SUFFIX}_smoke
     drain_smoke drain_${CBOOT_ENGINE_SUFFIX}_smoke
     offload_smoke offload_${CBOOT_ENGINE_SUFFIX}_smoke
+    stream_smoke stream_${CBOOT_ENGINE_SUFFIX}_smoke
     PROPERTIES TIMEOUT 30)

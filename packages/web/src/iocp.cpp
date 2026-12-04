@@ -38,6 +38,7 @@ import cboot.async;            // task / async_event（连接级协程）
 import cboot.web.http;
 import cboot.web.routing;
 import cboot.web.session;
+import cboot.web.stream;        // chunk_sink（流式响应写缝）
 
 namespace detail {
 
@@ -308,7 +309,33 @@ void on_write_complete(conn& c, DWORD bytes, BOOL ok) {
  * rbuf；挂起期间无 read 投递，rbuf 无人写入）。恢复后协程不再访问 e
  * （引擎此时可能已销毁——停机宽限超期路径）。
  */
+/**
+ * @brief IOCP 流式写缝（P2-10）：handler 的响应块追加 pending + 触发异步写
+ *
+ * 线程纪律：handler 继承恢复者的 conn.mu（inline 路径 worker 持锁、offload
+ * 路径 job 的 resume_mu 持锁），sink 因此不加锁。异步投递跨线程合法
+ * （overlapped），与 serve_conn 注释同款口径。背压 fail-loud：
+ * response_stream 在 buffered() 超水位时抛异常断开（v1 不挂起）。
+ */
+class conn_sink final : public web::chunk_sink {
+public:
+    explicit conn_sink(conn& c) : c_(c) {}
+
+    void enqueue(std::string_view bytes) override {
+        c_.pending.append(bytes.data(), bytes.size());
+        if (!c_.writing) start_write(c_);      // 未在写则立即投递
+    }
+
+    std::size_t buffered() const override {
+        return c_.pending.size() + (c_.writing ? c_.wbuf.size() : 0);
+    }
+
+private:
+    conn& c_;
+};
+
 task<void> serve_conn(engine& e, conn& c) {
+    conn_sink sink(c);                         // 寿命随协程帧（帧随 conn 释放）
     for (;;) {
         co_await c.read_ev;
         if (c.closing) co_return;
@@ -319,10 +346,10 @@ task<void> serve_conn(engine& e, conn& c) {
         if (e.ex) {
             http_session::offload_ctx oc{e.ex, c.weak_from_this().lock(), &c.mu};
             close = co_await c.session.on_bytes_ex(
-                oc, {c.rbuf, c.read_bytes}, c.pending, e.stopping->load());
+                oc, {c.rbuf, c.read_bytes}, c.pending, e.stopping->load(), &sink);
         } else {
             close = c.session.on_bytes({c.rbuf, c.read_bytes}, c.pending,
-                                       e.stopping->load());
+                                       e.stopping->load(), &sink);
         }
 
         // 异步写：未在写则立即启动；正在写则 pending 累积，由写完成续写

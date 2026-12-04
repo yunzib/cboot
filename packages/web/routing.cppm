@@ -9,6 +9,7 @@ import cboot.meta.reflect;    // members_of / annotation_of / type_of_t（全局
 import cboot.validation;      // body DTO 字段校验
 import cboot.web.http;
 import cboot.web.middleware;  // request_context / middleware_fn / UseMiddleware
+import cboot.web.stream;      // response_stream（流式响应参数注入）
 
 /**
  * @brief 路由 — 编译期路由表（注解提取）+ 运行时匹配调度
@@ -25,6 +26,7 @@ import cboot.web.middleware;  // request_context / middleware_fn / UseMiddleware
  * handler 参数协议（按声明序）：
  *   Request（或 const Request&）→ 请求本体（≤1 个）
  *   request_context（或 const&）→ 请求上下文（≤1 个）
+ *   response_stream（或 const&）→ 流式响应写入器（≤1 个，session 注入）
  *   聚合体                     → JSON body 反序列化（≤1 个，POST）
  *   数值 / string / string_view → 路径参数（按 {x} 出现序消费）
  * 返回值：Response
@@ -228,6 +230,13 @@ decltype(auto) make_arg(web::request_context& ctx,
         return ctx.request;    // const Request& / Request（按值拷贝）皆可绑定
     } else if constexpr (pt == ^^web::request_context) {
         return ctx;
+    } else if constexpr (pt == ^^web::response_stream) {
+        // 流式响应写入器：session 经 dispatch 注入（sink 绑定连接写路径）；
+        // 直连 dispatch（无 sink）时明确报错 → 500（fail-loud）
+        if (auto* sp = ctx.find<web::response_stream*>())
+            return **sp;
+        throw std::runtime_error(
+            "cboot.web: response_stream param requires a streaming dispatch");
     } else if constexpr (std::is_aggregate_v<P> && !std::is_array_v<P>) {
         // body DTO：JSON 解析/类型错误与字段校验失败都归入 400。
         try {
@@ -500,6 +509,13 @@ public:
                       std::string_view body) const;
     Response dispatch(std::string_view method, std::string_view target,
                       std::string_view body, std::string_view headers) const;
+    /**
+     * @brief 流式调度：stream 非空时注入 request_context，handler 可声明
+     *        `web::response_stream&` 参数逐块下发（仅 session 运行时使用）
+     */
+    Response dispatch(std::string_view method, std::string_view target,
+                      std::string_view body, std::string_view headers,
+                      web::response_stream* stream) const;
 
     std::size_t size() const { return routes_.size(); }
     std::size_t middleware_count() const { return middlewares_.size(); }

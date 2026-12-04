@@ -10,7 +10,8 @@ cboot_package(web
     TIER runtime
     # access.cppm：request_id + 访问日志（依赖 log 的 MDC/logger、json 转义）
     # ratelimit.cppm：固定窗口限流中间件（依赖 metrics 计数）
-    MODULES http.cppm parser.cppm session.cppm middleware.cppm access.cppm error.cppm cors.cppm ratelimit.cppm routing.cppm server.cppm
+    # stream.cppm：流式响应 chunk_sink / response_stream（P2-10；依赖 async 协程）
+    MODULES http.cppm parser.cppm stream.cppm session.cppm middleware.cppm access.cppm error.cppm cors.cppm ratelimit.cppm routing.cppm server.cppm
     SOURCES src/routing.cpp src/server.cpp src/iocp.cpp src/epoll.cpp
     DEPENDS aop async core json log meta validation
 )

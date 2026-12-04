@@ -237,6 +237,8 @@ struct [[=Config{"db"}]] DbProps {
 - 路径模板 `/users/{id}/{field}`，`{...}` 段按出现顺序消费 handler 参数。
 - handler 参数按声明序解释：
   - `Request` → 请求本体（method/path/query/body 都是视图，只在本次调用内有效）；
+  - `web::response_stream&` → 流式响应写入器（chunked 增量发送 / SSE，
+    见 `cboot.web.stream`；首次 `write` 发头块，中途异常断开连接）；
   - 聚合体（struct）→ JSON body 反序列化；
   - 数值/字符串 → 路径参数（数值走 `from_chars`）。
 - 返回 `Response`；也可以返回 `task<Response>`（dispatch 内 `sync_wait`）。

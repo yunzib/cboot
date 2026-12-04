@@ -6,6 +6,7 @@ import cboot.web.http;
 import cboot.web.parser;
 import cboot.web.routing;
 import cboot.web.error;
+import cboot.web.stream;
 
 /**
  * @brief HTTP 会话层 — 传输无关的"字节进 → 字节出"协议核心
@@ -34,24 +35,6 @@ Response connector_error(int status, std::string code, std::string message) {
 }
 
 } // namespace
-
-export std::string_view http_status_text(int code) {
-    switch (code) {
-    case 200: return "OK";
-    case 201: return "Created";
-    case 204: return "No Content";
-    case 400: return "Bad Request";
-    case 401: return "Unauthorized";
-    case 403: return "Forbidden";
-    case 404: return "Not Found";
-    case 405: return "Method Not Allowed";
-    case 413: return "Payload Too Large";
-    case 500: return "Internal Server Error";
-    case 503: return "Service Unavailable";
-    case 504: return "Gateway Timeout";
-    default:  return "Status";
-    }
-}
 
 export Response http_make_error(int status, std::string_view text) {
     Response r = Response::text(std::string(text));
@@ -101,8 +84,14 @@ public:
     explicit http_session(const router& r, std::size_t handler_timeout_ms = 0)
         : router_(r), handler_timeout_ms_(handler_timeout_ms) {}
 
-    /** @brief 喂入字节；out 追加响应；返回 true = 应关闭连接 */
-    bool on_bytes(std::string_view data, std::string& out, bool stopping) {
+    /**
+     * @brief 喂入字节；out 追加响应；返回 true = 应关闭连接
+     *
+     * sink 非空时启用流式：handler 经 `web::response_stream&` 参数逐块
+     * 下发（chunked），sink 由后端绑定到连接写路径（见 cboot.web.stream）。
+     */
+    bool on_bytes(std::string_view data, std::string& out, bool stopping,
+                  web::chunk_sink* sink = nullptr) {
         parser_.feed(data);
         parsed_request rq;
         while (true) {
@@ -124,29 +113,43 @@ public:
             case request_parser::result::complete:
                 break;
             }
+            // keep 决策先于 dispatch：流式头块发出时即需 Connection 头
+            const bool keep = rq.keep_alive && !stopping
+                           && served_ + 1 < max_requests_per_connection;
+            web::response_stream stream(sink, keep);
             const auto t0 = std::chrono::steady_clock::now();
             Response resp;
             try {
-                resp = router_.dispatch(rq.method, rq.target, rq.body, rq.headers);
+                resp = router_.dispatch(rq.method, rq.target, rq.body,
+                                        rq.headers, sink ? &stream : nullptr);
             } catch (const std::exception& e) {
                 resp = connector_error(500, "internal", e.what());
             } catch (...) {
                 resp = connector_error(500, "internal", "internal error");
             }
+            ++served_;
+            // 流断裂判定：流已开始后无法回错误响应——handler 异常被 dispatch
+            // 转成 4xx/5xx（全局错误层契约），以此判定断开连接
+            const bool stream_broke = stream.started() && resp.status >= 400;
             // HEAD：剥离 body 但保留 GET 会返回的 Content-Length（RFC 9110）
             const bool is_head = rq.method == "HEAD";   // 方法大小写敏感
             const std::size_t declared = resp.body.size();
             if (is_head) resp.body.clear();
             parser_.consume(rq.consumed);    // 视图有效期至此结束
-            if (handler_timeout_ms_ != 0) {
+            if (handler_timeout_ms_ != 0 && !stream.started()) {
                 const auto us = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - t0).count();
                 if (static_cast<std::size_t>(us) > handler_timeout_ms_)
                     resp = connector_error(504, "gateway_timeout",
                                            "gateway timeout (handler budget)");
             }
-            const bool keep = rq.keep_alive && !stopping
-                           && ++served_ < max_requests_per_connection;
+            if (stream.started()) {
+                // 断裂时不发终止块：截断的 chunked 流即客户端感知失败的信号
+                if (stream_broke) return true;
+                stream.finish();             // 终止块（经 sink，与数据有序）
+                if (!keep) return true;
+                continue;                    // 头块已发出，不再序列化 resp
+            }
             http_append_response(out, resp, keep,
                                  is_head ? std::optional<std::size_t>(declared)
                                          : std::nullopt);
@@ -189,7 +192,8 @@ public:
      * 恢复后执行——与同步路径同构。
      */
     task<bool> on_bytes_ex(const offload_ctx& oc, std::string_view data,
-                           std::string& out, bool stopping) {
+                           std::string& out, bool stopping,
+                           web::chunk_sink* sink = nullptr) {
         parser_.feed(data);
         parsed_request rq;
         while (true) {
@@ -211,14 +215,19 @@ public:
             case request_parser::result::complete:
                 break;
             }
+            // keep 决策先于 dispatch：流式头块发出时即需 Connection 头
+            const bool keep = rq.keep_alive && !stopping
+                           && served_ + 1 < max_requests_per_connection;
+            web::response_stream stream(sink, keep);
             const auto t0 = std::chrono::steady_clock::now();
             Response resp;
             if (oc.ex) {
                 try {
                     co_await oc.ex->schedule(
-                        [this, &rq, &resp] {
+                        [this, &rq, &resp, &stream] {
                             resp = router_.dispatch(rq.method, rq.target,
-                                                    rq.body, rq.headers);
+                                                    rq.body, rq.headers,
+                                                    &stream);
                         },
                         oc.keepalive, oc.resume_mu);
                 } catch (const std::exception& e) {
@@ -229,14 +238,26 @@ public:
             } else {
                 try {
                     resp = router_.dispatch(rq.method, rq.target, rq.body,
-                                            rq.headers);
+                                            rq.headers,
+                                            sink ? &stream : nullptr);
                 } catch (const std::exception& e) {
                     resp = connector_error(500, "internal", e.what());
                 } catch (...) {
                     resp = connector_error(500, "internal", "internal error");
                 }
             }
+            ++served_;
+            // 流断裂判定：流已开始后无法回错误响应——handler 异常被 dispatch
+            // 转成 4xx/5xx（全局错误层契约），以此判定断开连接
+            const bool stream_broke = stream.started() && resp.status >= 400;
             parser_.consume(rq.consumed);    // 视图有效期至此结束
+            if (stream.started()) {
+                // 断裂时不发终止块：截断的 chunked 流即客户端感知失败的信号
+                if (stream_broke) co_return true;
+                stream.finish();             // 终止块（经 sink，与数据有序）
+                if (!keep) co_return true;
+                continue;                    // 头块已发出，不再序列化 resp
+            }
             // HEAD：剥离 body 但保留 GET 会返回的 Content-Length（RFC 9110）
             const bool is_head = rq.method == "HEAD";   // 方法大小写敏感
             const std::size_t declared = resp.body.size();
@@ -248,8 +269,6 @@ public:
                     resp = connector_error(504, "gateway_timeout",
                                            "gateway timeout (handler budget)");
             }
-            const bool keep = rq.keep_alive && !stopping
-                           && ++served_ < max_requests_per_connection;
             http_append_response(out, resp, keep,
                                  is_head ? std::optional<std::size_t>(declared)
                                          : std::nullopt);
