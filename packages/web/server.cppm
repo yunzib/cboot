@@ -73,6 +73,7 @@ namespace detail {
         std::size_t max_conns = 0;            // 0 = 不限
         std::size_t handler_timeout_ms = 0;   // 0 = 不限
         std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限（0 = 立即关闭）
+        std::size_t body_limit = 1024 * 1024;   // 请求体上限（0 = 不限）
         backend_stats stats{};                // 连接计数回填（观测缝）
         executor* offload = nullptr;   // handler 执行器（空 = IO 线程内联）
     };
@@ -116,6 +117,7 @@ export struct server_config {
     std::size_t handler_timeout_ms = 0; // 0 = 不限；handler 超预算 → 504（SLA，不可抢占）
     std::size_t send_timeout_ms = 30'000; // 写超时（慢客户端）→ 断开
     std::size_t shutdown_grace_ms = 30'000; // 停机排空宽限：等在途请求完成（0 = 立即关闭）
+    std::size_t body_limit = 1024 * 1024;   // 请求体上限（字节；0 = 不限）→ 413
     // handler 执行器线程数：0 = 关闭 offload（IO 线程内联 dispatch，缺省）；
     // N = 固定池。仅 iocp/epoll 后端生效——threads 后端每连接独立线程，
     // 天然隔离，恒为内联。
@@ -145,6 +147,7 @@ public:
           handler_timeout_ms_(cfg.handler_timeout_ms),
           send_timeout_ms_(cfg.send_timeout_ms),
           shutdown_grace_ms_(cfg.shutdown_grace_ms),
+          body_limit_(cfg.body_limit),
           offload_workers_(cfg.offload_workers) {
         detail::net_startup();    // 平台启动缝（Windows: WSAStartup）
         net_started_ = true;
@@ -266,6 +269,7 @@ private:
     std::size_t handler_timeout_ms_ = 0;
     std::size_t send_timeout_ms_ = 30'000;
     std::size_t shutdown_grace_ms_ = 30'000; // 停机排空宽限（引擎后端使用）
+    std::size_t body_limit_ = 1024 * 1024;   // 请求体上限（引擎后端使用）
     std::size_t offload_workers_ = 0;        // 执行器线程数（0 = 内联）
 
     std::atomic<std::size_t> active_conns_{0};   // 未关闭连接数（三后端统一回填）

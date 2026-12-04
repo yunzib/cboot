@@ -65,8 +65,8 @@ int set_nonblocking(int fd) {
 
 struct conn : std::enable_shared_from_this<conn> {
     conn(int f, const router& r, std::size_t handler_timeout_ms,
-         backend_stats st)
-        : fd(f), session(r, handler_timeout_ms), stats(st) {
+         std::size_t body_limit, backend_stats st)
+        : fd(f), session(r, handler_timeout_ms, body_limit), stats(st) {
         pending.reserve(512);        // 热路径零分配起步
         if (stats.active_conns) stats.active_conns->fetch_add(1);   // 建连计入（对称点见析构/close_conn）
     }
@@ -108,6 +108,7 @@ struct engine {
     std::size_t max_conns = 0;      // 0 = 不限
     std::size_t handler_timeout_ms = 0;
     std::size_t send_timeout_ms = 30'000;
+    std::size_t body_limit = 1024 * 1024;   // 请求体上限（0 = 不限）
     std::unordered_map<int, std::shared_ptr<conn>> conns;   // key = fd
                                                             // 共享所有权：offload 闭包在
                                                             // handler 执行期持连接强引用
@@ -290,7 +291,8 @@ void on_accept(engine& e) {
             ::close(fd);
             continue;
         }
-        auto c = std::make_shared<conn>(fd, *e.routes, e.handler_timeout_ms, e.stats);
+        auto c = std::make_shared<conn>(fd, *e.routes, e.handler_timeout_ms,
+                                        e.body_limit, e.stats);
         epoll_event ev{};
         ev.events = EPOLLIN | EPOLLRDHUP;
         ev.data.fd = fd;
@@ -336,6 +338,7 @@ backend_handle epoll_create(router& r, const backend_start& start) {
     e->max_conns = start.max_conns;
     e->handler_timeout_ms = start.handler_timeout_ms;
     e->shutdown_grace_ms = start.shutdown_grace_ms;
+    e->body_limit = start.body_limit;
     e->stats = start.stats;
     e->ex = start.offload;        // handler 执行器（空 = IO 线程内联）
 

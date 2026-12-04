@@ -469,6 +469,10 @@ struct boot_runner<type_list<Ts...>, type_list<Hs...>, type_list<Ls...>> {
             if (auto v = cfg->get_expanded("server.shutdown_grace_ms")) {
                 try { sc.shutdown_grace_ms = std::stoul(std::string(*v)); } catch (...) {}
             }
+            // 请求体上限（字节；0 = 不限；缺省 1 MB）→ 超出 413
+            if (auto v = cfg->get_expanded("server.body_limit")) {
+                try { sc.body_limit = std::stoul(std::string(*v)); } catch (...) {}
+            }
             // handler 执行器线程数："auto"（缺省，硬件并发）/"0"（内联）/"N"
             if (auto v = cfg->get_expanded("server.offload_workers")) {
                 const std::string s(*v);

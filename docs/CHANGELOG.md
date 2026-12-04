@@ -2,6 +2,14 @@
 
 # 0.2.1 — 2026-12-04
 
+### 新增（请求体上限可配置）
+- `server.body_limit`：单请求 body 上限（字节）从固定 1 MB 改为配置项，
+  超出 → 413 并关闭连接；`0 = 不限`。Content-Length 声明检查与
+  chunked 累计检查同用该上限，`server_config` → `backend_start` →
+  三后端连接 → 解析器全链贯通。
+
+### 新增（CSRF 防护）
+
 ### 新增（缓存组件）
 - 契约组件 `cboot.cache`：抽象接口 `cache::Cache` + 内存实现
   `cache::KVCache`（final）——put/get/erase/size/clear/stats；TTL 惰性

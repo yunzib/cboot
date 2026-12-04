@@ -156,6 +156,48 @@ int main() {
     if (!out.contains("hi")) return 102;
     if (count_of(out, "hello world") != 1) return 103;
 
+    // ── 13. body 上限可配：小上限 → 413；未超 → 正常；0 = 不限 ──────────
+    {
+        http_session sl(r, 0, 64);         // 上限 64 字节
+        out.clear();
+        if (!sl.on_bytes("POST /echo HTTP/1.1\r\nHost: b\r\n"
+                         "Content-Length: 100\r\n\r\n", out, false))
+            return 110;                    // CL 100 > 64 → 413 且关闭
+        if (!out.contains("HTTP/1.1 413")) return 111;
+
+        http_session sl2(r, 0, 64);
+        out.clear();
+        if (sl2.on_bytes("POST /echo HTTP/1.1\r\nHost: b\r\n"
+                         "Content-Length: 5\r\n\r\nhello", out, false))
+            return 112;
+        if (!out.contains("HTTP/1.1 200")) return 113;
+
+        http_session su(r, 0, 0);          // 0 = 不限
+        out.clear();
+        if (su.on_bytes("POST /echo HTTP/1.1\r\nHost: b\r\n"
+                        "Content-Length: 100\r\n\r\n" + std::string(100, 'a'),
+                        out, false))
+            return 114;
+        if (!out.contains("HTTP/1.1 200")) return 115;
+
+        http_session sc(r, 0, 16);         // chunked 累计同样受上限约束
+        out.clear();
+        if (sc.on_bytes("POST /echo HTTP/1.1\r\nHost: b\r\n"
+                        "Transfer-Encoding: chunked\r\n\r\n"
+                        "2\r\nhi\r\n2\r\nhi\r\n2\r\nhi\r\n0\r\n\r\n", out,
+                        false))
+            return 116;                    // 累计 6 < 16：放行不关闭
+        if (!out.contains("HTTP/1.1 200")) return 117;
+
+        http_session sc2(r, 0, 3);         // 上限 3：第二块累计 4 > 3
+        out.clear();
+        if (!sc2.on_bytes("POST /echo HTTP/1.1\r\nHost: b\r\n"
+                          "Transfer-Encoding: chunked\r\n\r\n"
+                          "2\r\nhi\r\n2\r\nhi\r\n0\r\n\r\n", out, false))
+            return 118;
+        if (!out.contains("HTTP/1.1 413")) return 119;
+    }
+
     std::println("PROTO EDGE SMOKE: PASS");
     return 0;
 }

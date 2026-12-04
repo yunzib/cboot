@@ -80,9 +80,13 @@ public:
      * @param handler_timeout_ms 单请求 handler 预算（0 = 不限）。超时返回 504：
      *   同步 handler 无法安全抢占，本项为 **SLA 语义**（超时即判定失败），
      *   而非中断执行；真正的执行级超时需异步 handler + 取消（后续项）。
+     * @param body_limit 请求体上限（字节；0 = 不限）。超出 → 413。
      */
-    explicit http_session(const router& r, std::size_t handler_timeout_ms = 0)
-        : router_(r), handler_timeout_ms_(handler_timeout_ms) {}
+    explicit http_session(const router& r, std::size_t handler_timeout_ms = 0,
+                          std::size_t body_limit =
+                              request_parser::default_body_limit)
+        : router_(r), handler_timeout_ms_(handler_timeout_ms),
+          parser_(body_limit) {}
 
     /**
      * @brief 喂入字节；out 追加响应；返回 true = 应关闭连接

@@ -55,8 +55,8 @@ constexpr auto kRequestDeadline = std::chrono::milliseconds(30'000);
 
 struct conn : std::enable_shared_from_this<conn> {
     conn(SOCKET s, const router& r, std::size_t handler_timeout_ms,
-         backend_stats st)
-        : sock(s), session(r, handler_timeout_ms), stats(st) {
+         std::size_t body_limit, backend_stats st)
+        : sock(s), session(r, handler_timeout_ms, body_limit), stats(st) {
         pending.reserve(512);        // 热路径零分配起步
         wbuf.reserve(512);
         if (stats.active_conns) stats.active_conns->fetch_add(1);   // 建连计入（对称点见析构/close_conn）
@@ -121,6 +121,7 @@ struct engine {
     std::size_t max_conns = 0;      // 0 = 不限
     std::size_t handler_timeout_ms = 0;
     std::size_t send_timeout_ms = 30'000;
+    std::size_t body_limit = 1024 * 1024;   // 请求体上限（0 = 不限）
 };
 
 /** @brief 关闭连接（调用方须持有 conn.mu）；active 计数在此对称递减 */
@@ -247,7 +248,7 @@ void on_accept(engine& e, BOOL ok) {
     }
 
     auto c = std::make_shared<conn>(e.asock, *e.routes, e.handler_timeout_ms,
-                                    e.stats);
+                                    e.body_limit, e.stats);
     e.asock = INVALID_SOCKET;
     if (::CreateIoCompletionPort(reinterpret_cast<HANDLE>(c->sock), e.iocp,
                                  reinterpret_cast<ULONG_PTR>(c.get()), 0) == nullptr) {
@@ -479,6 +480,7 @@ backend_handle iocp_create(router& r, const backend_start& start) {
     e->max_conns = start.max_conns;
     e->handler_timeout_ms = start.handler_timeout_ms;
     e->shutdown_grace_ms = start.shutdown_grace_ms;
+    e->body_limit = start.body_limit;
     e->stats = start.stats;
     e->ex = start.offload;      // handler 执行器（空 = IO 线程内联）
     std::size_t n = start.workers;

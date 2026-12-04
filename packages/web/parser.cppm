@@ -19,7 +19,8 @@ import std;
  *     视图仍指向解析器——有效期契约与 CL 路径一致）
  *   - Expect: 100-continue：头块已完整而 body 未到齐时置 continue_pending_
  *     标记，调用方经 take_continue_pending() 取走后先发 interim 响应
- *   - 限额：头部 64 KB / body 1 MB（超出返回 too_large，由调用方回 413）
+ *   - 限额：头部 64 KB / body 上限可配（server.body_limit，缺省 1 MB、
+ *     0 = 不限；超出返回 too_large，由调用方回 413）
  *   - 连接复用：HTTP/1.1 默认 keep-alive；`Connection: close` 关闭
  *   - smuggling 防护：Content-Length 与 Transfer-Encoding 同现 → error
  *     （调用方回 400）；重复 Content-Length 值不同同样拒绝；
@@ -39,9 +40,13 @@ export struct parsed_request {
 export class request_parser {
 public:
     static constexpr std::size_t max_header_bytes = 64 * 1024;
-    static constexpr std::size_t max_body_bytes = 1024 * 1024;
+    static constexpr std::size_t default_body_limit = 1024 * 1024;
 
     enum class result { complete, need_more, error, too_large };
+
+    /** @brief body 上限（字节）；0 = 不限。缺省 1 MB（安全默认） */
+    explicit request_parser(std::size_t body_limit = default_body_limit)
+        : body_limit_(body_limit == 0 ? std::size_t(-1) : body_limit) {}
 
     /** @brief 追加到达的字节（可任意切分） */
     void feed(std::string_view data) { buf_.append(data); }
@@ -99,7 +104,7 @@ public:
             out.consumed = end - pos_;
         } else {
             const std::size_t cl = hi.content_length;
-            if (cl > max_body_bytes) return result::too_large;
+            if (cl > body_limit_) return result::too_large;
             if (buf_.size() - pos_ < he - pos_ + 4 + cl) {
                 if (hi.expect_continue) continue_pending_ = true;
                 return result::need_more;
@@ -142,6 +147,7 @@ public:
     std::size_t pending_bytes() const { return buf_.size() - pos_; }
 
 private:
+    std::size_t body_limit_ = default_body_limit;  // 字节（SIZE_MAX = 不限）
     std::string buf_;
     std::size_t pos_ = 0;      // 已消费前缀偏移（不搬移，accepted）
     std::string chunked_body_; // chunked 请求体的解码 scratch（复用，避免每请求分配）
@@ -277,7 +283,7 @@ private:
                 }
                 break;
             }
-            if (chunked_body_.size() + size > max_body_bytes)
+            if (chunked_body_.size() + size > body_limit_)
                 return result::too_large;
             if (buf_.size() - p < size + 2) return result::need_more;
             chunked_body_.append(buf_.data() + p, size);

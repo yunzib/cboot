@@ -116,6 +116,7 @@ int server::run() {
         start.max_conns = max_conns_;
         start.handler_timeout_ms = handler_timeout_ms_;
         start.shutdown_grace_ms = shutdown_grace_ms_;
+        start.body_limit = body_limit_;
         start.stats = {&active_conns_, &accepted_conns_};
         start.offload = offload_.get();       // 空 = 引擎内联 dispatch
         detail::backend_handle h = ops->create(router_, start);
@@ -279,7 +280,7 @@ void server::handle_client(SOCKET c) {
     // 写超时（慢客户端不读 → send 失败 → 断开）
     set_socket_timeout(c, SO_SNDTIMEO, send_timeout_ms_);
 
-    http_session session(router_, handler_timeout_ms_);
+    http_session session(router_, handler_timeout_ms_, body_limit_);
     std::string out;
     std::string buf(8192, '\0');
     socket_sink sink(c);                   // 流式写缝（阻塞发送 = 背压）
