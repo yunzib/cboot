@@ -109,6 +109,11 @@ Response router::dispatch(std::string_view method, std::string_view target,
                           std::string_view body, std::string_view headers) const {
     // 方法解析（未知方法 → 405 并给 Allow）
     const std::optional<http_method> m = method_from_name(method);
+    // HEAD 按 RFC 9110 §9.3.2 与 GET 同义：映射到 GET 路由（响应 body 由
+    // session 层剥离，Content-Length 保留 GET 的值）
+    const bool is_head = m == http_method::head;
+    const http_method match_m = is_head ? http_method::get
+                                        : m.value_or(http_method::get);
     std::string_view path = target;
     std::string_view query;
     if (std::size_t q = target.find('?'); q != std::string_view::npos) {
@@ -127,7 +132,7 @@ Response router::dispatch(std::string_view method, std::string_view target,
     const route_item* matched = nullptr;
     if (m) {
         for (const auto& r : routes_) {
-            if (r.method != *m) continue;
+            if (r.method != match_m) continue;
             if (path_matches(r.segs, segs, pp)) {
                 matched = &r;
                 break;

@@ -89,6 +89,11 @@ add_executable(cboot_web_routing_smoke web/web_routing_smoke.cpp)
 target_link_libraries(cboot_web_routing_smoke PRIVATE cboot_web cboot_validation)
 add_test(NAME web_routing_smoke COMMAND cboot_web_routing_smoke)
 
+# 协议边缘（清单 3.1）：100-continue / chunked 请求体 / HEAD / CL-TE 防走私
+add_executable(cboot_proto_edge_smoke web/proto_edge_smoke.cpp)
+target_link_libraries(cboot_proto_edge_smoke PRIVATE cboot_web)
+add_test(NAME proto_edge_smoke COMMAND cboot_proto_edge_smoke)
+
 add_executable(cboot_web_middleware_smoke web/middleware_smoke.cpp)
 target_link_libraries(cboot_web_middleware_smoke PRIVATE cboot_web)
 add_test(NAME web_middleware_smoke COMMAND cboot_web_middleware_smoke)
@@ -241,7 +246,8 @@ set_tests_properties(web_server_smoke PROPERTIES TIMEOUT 30)
 set_tests_properties(
     context_smoke named_smoke value_smoke profile_smoke event_smoke
     scheduled_smoke schedule_expr_smoke component_smoke health_smoke
-    json_smoke config_smoke web_routing_smoke smoke_reflect class_smoke
+    json_smoke config_smoke web_routing_smoke proto_edge_smoke
+    smoke_reflect class_smoke
     aop_smoke lifecycle_aspect_smoke method_aspect_smoke
     autoscan_smoke async_smoke backend_select_smoke access_smoke
     metrics_smoke ratelimit_smoke

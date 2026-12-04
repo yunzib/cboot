@@ -2,6 +2,20 @@
 
 # 0.2.1 — 2026-12-04
 
+### 新增（协议边缘）
+- `Expect: 100-continue`：头块已完整而 body 未到齐时先回
+  `HTTP/1.1 100 Continue` interim 响应（curl 等 HTTP/1.1 客户端发
+  >1KB body 不再固定等待约 1s）；body 随请求一次到齐或 interim
+  已发不重复发送。
+- 请求体 `Transfer-Encoding: chunked` 解码：增量逐块解析（size 行 hex、
+  `;chunk-ext` 忽略、trailer 丢弃），数据拼入复用 scratch、视图契约与
+  Content-Length 路径一致；半包支持、超限 413、与 pipelining 共存。
+- `HEAD` 方法：按 RFC 9110 映射到 GET 路由执行，响应剥离 body 但保留
+  GET 的 `Content-Length`；POST-only 路由 → 405 + Allow。
+- request smuggling 防护：`Content-Length` 与 `Transfer-Encoding` 同现
+  → 400 并关闭连接；重复 `Content-Length` 值不同 → 400；
+  `Transfer-Encoding` 不含 chunked（如 gzip）→ 400。
+
 ### 新增（Linux 平台运行级验证）
 - Linux（Ubuntu 26.04 + GCC 16.2 源码安装 + CMake 4.3.2）全量构建/测试通过：
   Debug/Release 双树 ctest 40/40——**epoll 后端 5 项运行级用例首次真跑**

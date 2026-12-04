@@ -16,12 +16,15 @@ export import cboot.json;
 
 // ==================== 方法 ====================
 
-export enum class http_method : std::uint8_t { get, post, put, del, patch, options };
+export enum class http_method : std::uint8_t {
+    get, head, post, put, del, patch, options
+};
 
-/** @brief 方法名（"GET"/"POST"/"PUT"/"DELETE"/"PATCH"/"OPTIONS"；未知返回空） */
+/** @brief 方法名（"GET"/"HEAD"/"POST"/"PUT"/"DELETE"/"PATCH"/"OPTIONS"；未知返回空） */
 export constexpr std::string_view method_name(http_method m) {
     switch (m) {
     case http_method::get:     return "GET";
+    case http_method::head:    return "HEAD";
     case http_method::post:    return "POST";
     case http_method::put:     return "PUT";
     case http_method::del:     return "DELETE";
@@ -33,8 +36,8 @@ export constexpr std::string_view method_name(http_method m) {
 
 /** @brief 方法名 → 方法（大小写敏感；未知 nullopt） */
 export constexpr std::optional<http_method> method_from_name(std::string_view s) {
-    for (http_method m : {http_method::get, http_method::post, http_method::put,
-                          http_method::del, http_method::patch,
+    for (http_method m : {http_method::get, http_method::head, http_method::post,
+                          http_method::put, http_method::del, http_method::patch,
                           http_method::options})
         if (method_name(m) == s) return m;
     return std::nullopt;

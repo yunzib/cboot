@@ -245,7 +245,9 @@ struct [[=Config{"db"}]] DbProps {
 - 响应：`Response::text(s)` 为 `text/plain`，默认 `application/json`；
   `json_response(dto)` 流式序列化；`Response::header(name, value)` 链式加头。
 - 协议行为由 session/parser 统一处理，不要在 handler 里重复：404、405 + Allow、
-  413、百分号解码、keep-alive、pipelining、超时。
+  413、百分号解码、keep-alive、pipelining、超时、`Expect: 100-continue`、
+  chunked 请求体解码、HEAD（映射 GET 路由，session 剥 body 保留 CL）、
+  CL/TE 同现或重复 CL 值不同 → 400（smuggling 防护）。
 - 手工挂载（测试常用）：
 
 ```cpp

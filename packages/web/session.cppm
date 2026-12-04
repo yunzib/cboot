@@ -59,8 +59,15 @@ export Response http_make_error(int status, std::string_view text) {
     return r;
 }
 
-/** @brief 序列化响应（追加到 out；keep_alive 决定连接头） */
-export void http_append_response(std::string& out, const Response& resp, bool keep_alive) {
+/**
+ * @brief 序列化响应（追加到 out；keep_alive 决定连接头）
+ *
+ * content_length：显式覆盖 Content-Length（HEAD 请求用——body 已剥离，
+ * 但按 RFC 9110 应保留 GET 会返回的长度，便于客户端预估大小）。
+ */
+export void http_append_response(
+    std::string& out, const Response& resp, bool keep_alive,
+    std::optional<std::size_t> content_length = std::nullopt) {
     out.append("HTTP/1.1 ");
     out.append(std::to_string(resp.status));
     out.push_back(' ');
@@ -68,7 +75,7 @@ export void http_append_response(std::string& out, const Response& resp, bool ke
     out.append("\r\nContent-Type: ");
     out.append(resp.content_type);
     out.append("\r\nContent-Length: ");
-    out.append(std::to_string(resp.body.size()));
+    out.append(std::to_string(content_length.value_or(resp.body.size())));
     out.append("\r\n");
     for (const auto& [name, value] : resp.headers) {
         out.append(name);
@@ -101,6 +108,9 @@ public:
         while (true) {
             switch (parser_.next(rq)) {
             case request_parser::result::need_more:
+                // Expect: 100-continue（头块完整、body 未到齐）→ interim 响应
+                if (parser_.take_continue_pending())
+                    out.append("HTTP/1.1 100 Continue\r\n\r\n");
                 return false;
             case request_parser::result::error:
                 http_append_response(out,
@@ -123,6 +133,10 @@ public:
             } catch (...) {
                 resp = connector_error(500, "internal", "internal error");
             }
+            // HEAD：剥离 body 但保留 GET 会返回的 Content-Length（RFC 9110）
+            const bool is_head = rq.method == "HEAD";   // 方法大小写敏感
+            const std::size_t declared = resp.body.size();
+            if (is_head) resp.body.clear();
             parser_.consume(rq.consumed);    // 视图有效期至此结束
             if (handler_timeout_ms_ != 0) {
                 const auto us = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -133,7 +147,9 @@ public:
             }
             const bool keep = rq.keep_alive && !stopping
                            && ++served_ < max_requests_per_connection;
-            http_append_response(out, resp, keep);
+            http_append_response(out, resp, keep,
+                                 is_head ? std::optional<std::size_t>(declared)
+                                         : std::nullopt);
             if (!keep) return true;
         }
     }
@@ -179,6 +195,9 @@ public:
         while (true) {
             switch (parser_.next(rq)) {
             case request_parser::result::need_more:
+                // Expect: 100-continue（头块完整、body 未到齐）→ interim 响应
+                if (parser_.take_continue_pending())
+                    out.append("HTTP/1.1 100 Continue\r\n\r\n");
                 co_return false;
             case request_parser::result::error:
                 http_append_response(out,
@@ -218,6 +237,10 @@ public:
                 }
             }
             parser_.consume(rq.consumed);    // 视图有效期至此结束
+            // HEAD：剥离 body 但保留 GET 会返回的 Content-Length（RFC 9110）
+            const bool is_head = rq.method == "HEAD";   // 方法大小写敏感
+            const std::size_t declared = resp.body.size();
+            if (is_head) resp.body.clear();
             if (handler_timeout_ms_ != 0) {
                 const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - t0).count();
@@ -227,7 +250,9 @@ public:
             }
             const bool keep = rq.keep_alive && !stopping
                            && ++served_ < max_requests_per_connection;
-            http_append_response(out, resp, keep);
+            http_append_response(out, resp, keep,
+                                 is_head ? std::optional<std::size_t>(declared)
+                                         : std::nullopt);
             if (!keep) co_return true;
         }
     }
