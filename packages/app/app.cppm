@@ -36,7 +36,8 @@ export import cboot.web.server;         // server
  *   - 单一规则：控制器也是 bean，必须标 [[=Bean{}]]（带路由方法却漏标 →
  *     编译错并指出类型名，杜绝隐式规则与静默 404）
  *   - 可见性边界（模块语义）：本 TU 直接声明，或 import 的模块 export 导出
- *   - 非注解类型（DTO/工具类）自动排除；容量上限 128
+ *   - 非注解类型（DTO/工具类）自动排除；扫描容量自适应（按实际 bean
+ *     数量物化，无人为上限——两遍扫描：去重计数 → 按数定容）
  *
  * 实例化纪律（GCC16 模块实测）：
  *   扫描标签（Tag/App）必须**依赖调用方类型**，否则 auto_beans_t<...> 是
@@ -224,8 +225,6 @@ namespace detail {
 void install_stop_handler(server& s);
 void remove_stop_handler();
 
-constexpr std::size_t scan_capacity = 128;
-
 /** @brief 全局命名空间反射 */
 consteval std::meta::info global_ns() { return std::meta::parent_of(^^scan_anchor); }
 
@@ -269,25 +268,52 @@ consteval void validate_route_owner(std::meta::info m) {
  * 必须模板化：consteval 求值在**实例化点**（消费方 TU）进行，才能看到
  * 消费方的全局声明；非模板 consteval 在模块定义期求值，只见模块自身。
  */
+/**
+ * @brief 第一遍：可见 Bean 候选计数（不去重，O(k) 单遍）
+ *
+ * 数量作为标量返回，供第二遍按实际数量物化定长数组——扫描容量自适应，
+ * 无人为上限（GCC16：info 数组带出常量语境必须定长，故拆两遍）。
+ * 不去重（去重集合需要 std 容器，而本模板体在消费方 TU 实例化，
+ * std::vector 名字查找不可依赖——纪律 20 同源；O(k²) 前序查重又超
+ * constexpr 操作数上限）：重复候选（using alias 等）只会让第二遍的
+ * 载体 array 略大，返回的 n 以第二遍去重填充结果为准。
+ */
 template <class Tag>
-consteval auto scan_visible_beans() {
-    std::array<std::meta::info, scan_capacity> out{};
+consteval std::size_t scan_count() {
     std::size_t n = 0;
     for (auto m : std::meta::members_of(global_ns(), std::meta::access_context::unchecked())) {
         if (std::meta::is_type(m) && !std::meta::is_template(m)
             && std::meta::is_complete_type(m) && std::meta::is_class_type(m))
             validate_route_owner(m);                   // 显式性校验（控制器必须标 Bean）
-        if (!is_scan_candidate(m)) continue;
-        bool dup = false;
-        for (std::size_t i = 0; i < n; ++i)
-            if (out[i] == m) { dup = true; break; }
-        if (dup) continue;
-        if (n >= scan_capacity)
-            throw std::define_static_string(
-                std::string("cboot: auto-discovery exceeded capacity ")
-                + std::to_string(scan_capacity)
-                + " beans — split modules or use explicit run<Beans...>()");
-        out[n++] = m;
+        if (is_scan_candidate(m)) ++n;
+    }
+    return n;
+}
+
+/**
+ * @brief 第二遍：按实际数量物化扫描结果（返回 pair{array<N_total>, n}）
+ *
+ * N = scan_count<Tag>()（候选总数）；n = 去重填充后的实际 bean 数
+ * ——**n 是权威数量**，下游 auto_bean_count / auto_bean_at 只认 n，
+ * fold 展开按实际数量走（不再空转定容量）。正常应用无重复候选，
+ * N == n；using alias 等病态重复只会让载体 array 略大，无碍。
+ */
+template <class Tag>
+consteval auto scan_visible_beans() {
+    constexpr std::size_t N = scan_count<Tag>();
+    std::array<std::meta::info, N> out{};
+    std::size_t n = 0;
+    // N == 0 须跳过填充体：零长度 std::array 的 operator[] 不可实例化
+    // （consteval-only 元素 + 普通成员函数 → 编译错；纪律同取下标器守卫）
+    if constexpr (N > 0) {
+        for (auto m : std::meta::members_of(global_ns(), std::meta::access_context::unchecked())) {
+            if (!is_scan_candidate(m)) continue;
+            bool dup = false;
+            for (std::size_t i = 0; i < n; ++i)
+                if (out[i] == m) { dup = true; break; }
+            if (dup) continue;
+            out[n++] = m;
+        }
     }
     return std::pair{out, n};
 }
@@ -795,8 +821,7 @@ consteval void validate_component_beans(std::meta::info c) {
     auto beans = alias_target(c, "beans");
     if (!beans) return;
 
-    std::array<std::meta::info, scan_capacity> seen{};
-    std::size_t n = 0;
+    std::vector<std::meta::info> seen;   // consteval 内 transient（不外逃）
 
     for (auto b : std::meta::template_arguments_of(*beans)) {
         if (!std::meta::is_type(b) || std::meta::is_template(b)
@@ -823,18 +848,14 @@ consteval void validate_component_beans(std::meta::info c) {
 
         validate_route_owner(b);
 
-        for (std::size_t i = 0; i < n; ++i)
-            if (seen[i] == b)
+        for (auto s : seen)
+            if (s == b)
                 throw std::define_static_string(
                     "cboot: component '" + std::string(component_name(c))
                     + "' lists bean '" + std::string(component_name(b))
                     + "' more than once");
 
-        if (n >= scan_capacity)
-            throw std::define_static_string(
-                "cboot: component bean list exceeded capacity "
-                + std::to_string(scan_capacity));
-        seen[n++] = b;
+        seen.push_back(b);
     }
 }
 

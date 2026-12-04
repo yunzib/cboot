@@ -94,6 +94,11 @@ add_executable(cboot_proto_edge_smoke web/proto_edge_smoke.cpp)
 target_link_libraries(cboot_proto_edge_smoke PRIVATE cboot_web)
 add_test(NAME proto_edge_smoke COMMAND cboot_proto_edge_smoke)
 
+# 扫描容量自适应：130 个 bean（> 旧定容量）编译期精确计数（static_assert）
+add_executable(cboot_scan_adaptive_smoke web/scan_adaptive_smoke.cpp)
+target_link_libraries(cboot_scan_adaptive_smoke PRIVATE cboot_app)
+add_test(NAME scan_adaptive_smoke COMMAND cboot_scan_adaptive_smoke)
+
 # 解析器 fuzz：语料回归（目录随源码传入）+ 固定 seed 变异循环
 add_executable(cboot_parser_fuzz web/parser_fuzz.cpp)
 target_link_libraries(cboot_parser_fuzz PRIVATE cboot_web)
