@@ -30,3 +30,4 @@ add_subdirectory(jwt)
 add_subdirectory(auth)
 add_subdirectory(auth.postgres)
 add_subdirectory(cache)     # 进程内 KV 缓存（TTL + LRU，线程安全）
+add_subdirectory(cache.redis)   # Redis 缓存驱动（预留形态，连接层待接入）

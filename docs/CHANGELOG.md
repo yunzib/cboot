@@ -3,13 +3,25 @@
 # 0.2.1 — 2026-12-04
 
 ### 新增（缓存组件）
-- 契约组件 `cboot.cache`：`cache::KVCache` 进程内 KV 缓存——put/get/
-  erase/size/clear/stats；TTL 惰性淘汰（get 命中时检查），容量上限按
-  LRU 逐出（默认 10000，`configure` 运行期调整）；value 为 std::string
-  （结构化对象经 JSON 序列化后存放）；全操作线程安全；默认不过期、
-  零配置依赖。应用经 `components = type_list<cache_component>` 选择，
-  业务 bean 构造器注入即用；独立包 `find_package(cboot.cache)`。
-  外部缓存（Redis）后续以同接口驱动组件扩展。
+- 契约组件 `cboot.cache`：抽象接口 `cache::Cache` + 内存实现
+  `cache::KVCache`（final）——put/get/erase/size/clear/stats；TTL 惰性
+  淘汰（get 命中时检查），容量上限按 LRU 逐出（默认 10000，`configure`
+  运行期调整，属内存实现属性不在接口）；value 为 std::string（结构化
+  对象经 JSON 序列化后存放）；全操作线程安全；默认不过期、零配置依赖。
+- 业务 bean 构造器注入 `cache::Cache&`（DI 派生类候选解析绑定实现
+  bean），缓存实现组件按部署形态二选一、业务代码零改动；接口只收窄
+  共性操作，介质特性走具体类型逃生口；同步阻塞口径（Redis 实现
+  handler 内调用配合 offload 隔离）。
+- 契约组件 `cboot.cache.redis`（Redis 驱动，预留形态）：`RedisCache`
+  完整实现 `cache::Cache` 接口 + `RedisProps` 连接配置（host/port/
+  password/db/超时/键前缀）；连接层（hiredis 或自实现 RESP）待实际
+  接入，当前操作 fail-loud（不静默空值），模块注释含接入工作清单
+  （命令映射 / INFO stats 统计映射 / 键前缀隔离 / 真连接集成测试口径）；
+  `cache_redis_component` 与 `cache_component` 二选一，同时选择在
+  基类参数解析处编译期报错。
+- 应用经 `components = type_list<cache_component>` 或
+  `<cache_redis_component>` 选择；独立包 `find_package(cboot.cache)` /
+  `find_package(cboot.cache.redis)` 可消费。
 
 ### 新增（流式响应 P2-10）
 - 流式响应：handler 声明 `web::response_stream&` 参数逐块下发，首次

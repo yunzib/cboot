@@ -30,8 +30,34 @@ struct CacheApp : application<CacheApp> {
     using components = type_list<cache_component>;
 };
 
+/** @brief 业务 bean 消费方：注入抽象接口 Cache&（DI 派生类候选解析贯通验证） */
+class ProfileService {
+public:
+    explicit ProfileService(cache::Cache& cache) : cache_(cache) {}
+
+    void save(std::string_view id, std::string profile) {
+        cache_.put("profile:" + std::string(id), std::move(profile));
+    }
+    std::optional<std::string> load(std::string_view id) {
+        return cache_.get("profile:" + std::string(id));
+    }
+
+private:
+    cache::Cache& cache_;
+};
+
 int main(int argc, char**) {
     cache::KVCache c;
+    cache::Cache& cache = c;       // 经接口使用（Redis 版接入点同此）
+
+    // ── 0. 接口注入：业务消费方经 Cache& 操作内存实现 ────────────────────
+    ProfileService svc(cache);
+    svc.save("u1", R"({"name":"alice"})");
+    if (!check(svc.load("u1") == std::optional<std::string>(R"({"name":"alice"})"),
+               101))
+        return 101;
+    if (!check(!svc.load("u2").has_value(), 102)) return 102;
+    c.clear();                       // 清场：后续用例从空缓存开始
 
     // ── 1. put/get 往返与覆盖 ────────────────────────────────────────────
     c.put("a", "1");

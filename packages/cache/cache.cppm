@@ -6,10 +6,13 @@ import cboot.meta.reflect;       // type_list（组件描述符）
 
 /**
  * @file cache.cppm
- * @brief 进程内 KV 缓存契约组件（cboot.cache）
+ * @brief 缓存契约组件（cboot.cache）：抽象接口 + 进程内内存实现
  *
- * 定位：仓库内最小缓存 bean 组件；Redis 等外部缓存
- * 后续以同接口的驱动组件扩展（对齐 orm / orm.postgres 的分层方式）。
+ * 分层（对齐 orm / auth 驱动组件模式）：
+ *   - cboot.cache（本包）：cache::Cache 接口 + KVCache 内存实现
+ *   - cboot.cache.redis（预留）：RedisCache : Cache 驱动组件，应用按部署
+ *     形态二选一组件，业务代码零改动（业务注入 cache::Cache&，
+ *     DI 派生类候选解析直接绑定所选实现）
  *
  * 能力与边界：
  *   - value 为 std::string：结构化对象请经 JSON 序列化后存放（v1 不做
@@ -22,7 +25,7 @@ import cboot.meta.reflect;       // type_list（组件描述符）
  *
  * 应用选择：
  *   using components = type_list<cache_component>;
- *   之后业务 bean 构造器注入 cache::KVCache& 即用。
+ *   之后业务 bean 构造器注入 cache::Cache& 即用。
  */
 
 export namespace cache {
@@ -33,6 +36,44 @@ struct cache_stats {
     std::uint64_t misses = 0;     // get 未命中（键不存在或已过期）
     std::uint64_t evictions = 0;  // 容量上限逐出（LRU 尾部）
     std::uint64_t expired = 0;    // 惰性过期删除
+};
+
+/**
+ * @brief 缓存抽象接口（稳定面）— 业务 bean 构造器注入此类型
+ *
+ * 分层（对齐 orm / auth 驱动组件模式）：
+ *   - cboot.cache：本接口 + 内存实现 KVCache（cache_component）
+ *   - cboot.cache.redis（预留）：RedisCache : Cache（cache_redis_component）
+ *   - 应用按部署形态二选一组件，业务代码零改动（DI 派生类候选解析：
+ *     容器中的实现 bean 直接绑定 Cache& 参数）
+ *
+ * 接口只收窄共性操作（get/put/erase/stats）。介质特有能力（Redis 的
+ * scan / pub-sub / pipeline 等）不进接口——需要时注入具体实现类型
+ * 走逃生口，避免接口被单一后端的特性绑架。
+ *
+ * 语义约定（各实现须遵守）：
+ *   - value 为 std::string：结构化对象经 JSON 序列化后存放
+ *   - ttl 非正数取实现默认；容量上限语义由实现自定（接口不含 configure——
+ *     容量/TTL 是实现属性：内存版有界，Redis 版由服务端 maxmemory 决定）
+ *   - 同步阻塞口径（与 orm 同款）：Redis 等网络实现在 handler 中调用时
+ *     配合 server.offload_workers 隔离；异步方法待 dispatch 协程化后扩展
+ *   - 多实例一致性由实现保证：内存版各实例独立，Redis 版天然共享
+ */
+class Cache {
+public:
+    virtual void put(std::string_view key, std::string value,
+                     std::chrono::milliseconds ttl = {}) = 0;
+    virtual std::optional<std::string> get(std::string_view key) = 0;
+    virtual bool erase(std::string_view key) = 0;
+    virtual std::size_t size() const = 0;
+    virtual void clear() = 0;
+    virtual cache_stats stats() const = 0;
+    virtual ~Cache() = default;
+
+protected:
+    Cache() = default;
+    Cache(const Cache&) = delete;
+    Cache& operator=(const Cache&) = delete;
 };
 
 /** @brief string_view 异构查找（免构造 string 键查询；C++20 透明哈希约定） */
@@ -51,16 +92,16 @@ struct sv_eq {
 };
 
 /**
- * @brief 进程内 KV 缓存（组件唯一 bean）
+ * @brief 进程内 KV 缓存（内存实现，组件唯一 bean）
  *
  * 线程安全：全部公开操作可多 worker 并发调用。
  */
-class [[=Bean{}]] KVCache {
+class [[=Bean{}]] KVCache final : public Cache {
 public:
     KVCache() = default;
 
     /**
-     * @brief 运行期调整容量与默认 TTL（仅启动期调用）
+     * @brief 运行期调整容量与默认 TTL（仅启动期调用；内存版特有，不在接口）
      *
      * max_entries 为 0 时按 1 处理（容量至少 1）；调整后立即按新上限
      * 截断超限条目。
@@ -79,7 +120,7 @@ public:
      * ttl 非正数时取默认 TTL；默认 TTL 也非正数 → 永不过期。
      */
     void put(std::string_view key, std::string value,
-             std::chrono::milliseconds ttl = {}) {
+             std::chrono::milliseconds ttl = {}) override {
         std::lock_guard lk(mu_);
         const auto eff = ttl > std::chrono::milliseconds::zero()
                              ? ttl : default_ttl_;
@@ -100,7 +141,7 @@ public:
     /**
      * @brief 读取（值拷贝返回）；命中提为最近使用，过期条目惰性删除
      */
-    std::optional<std::string> get(std::string_view key) {
+    std::optional<std::string> get(std::string_view key) override {
         std::lock_guard lk(mu_);
         auto it = map_.find(key);
         if (it == map_.end()) {
@@ -120,7 +161,7 @@ public:
     }
 
     /** @brief 删除；返回是否存在 */
-    bool erase(std::string_view key) {
+    bool erase(std::string_view key) override {
         std::lock_guard lk(mu_);
         auto it = map_.find(key);
         if (it == map_.end()) return false;
@@ -130,20 +171,20 @@ public:
     }
 
     /** @brief 条目数（含未访问的已过期条目——惰性淘汰，size 不扫描） */
-    std::size_t size() const {
+    std::size_t size() const override {
         std::lock_guard lk(mu_);
         return map_.size();
     }
 
     /** @brief 清空（统计保留——观测口径为组件终身累计） */
-    void clear() {
+    void clear() override {
         std::lock_guard lk(mu_);
         map_.clear();
         lru_.clear();
     }
 
     /** @brief 统计快照 */
-    cache_stats stats() const {
+    cache_stats stats() const override {
         std::lock_guard lk(mu_);
         return cache_stats{hits_, misses_, evictions_, expired_};
     }
@@ -180,9 +221,10 @@ private:
 } // namespace cache
 
 /**
- * @brief 契约组件描述符：贡献进程内 KV 缓存 bean
+ * @brief 契约组件描述符：贡献内存实现 KVCache（绑定 cache::Cache 接口）
  *
- * 应用选择：
+ * 应用选择（按部署形态二选一；Redis 驱动组件就绪后换 cache_redis_component，
+ * 业务代码零改动）：
  *   using components = type_list<cache_component>;
  */
 export struct cache_component {
