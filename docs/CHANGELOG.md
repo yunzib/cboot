@@ -47,6 +47,23 @@
   → 400 并关闭连接；重复 `Content-Length` 值不同 → 400；
   `Transfer-Encoding` 不含 chunked（如 gzip）→ 400。
 
+### 新增（OpenAPI 文档组件）
+- 契约组件 `cboot.openapi`：启动期（全部 bean 构造后）编译期扫描
+  控制器路由注解与 DTO 反射，生成 OpenAPI 3.0 文档，经内置端点
+  `GET /openapi.json` 提供；仅 dev profile 暴露，非 dev 恒 404
+  （对齐 /beans 门禁语义）。
+- 路由提取为组件自扫（编译期读 `[[=Get]]` 等注解），cboot.web 源码
+  零改动。paths：method + path、summary（控制器.方法）、路径参数
+  （段名 + integer/number/string）、JSON body 聚合体（$ref）；
+  同 path 多 method 合并同一键。
+- schemas：聚合体 DTO 递归展开（optional 去壳 / vector→array /
+  嵌套聚合 $ref / 枚举按 string）；`NotBlank` → required、
+  `Range` → minimum/maximum；query 参数与响应结构不可知，不生成。
+- handler 参数绑定口径与路由一致：Request / request_context /
+  response_stream 框架注入参数不进文档。
+- 应用经 `components = type_list<openapi_component>` 选择（不选零
+  成本）；独立包 `find_package(cboot.openapi)` 可消费。
+
 ### 新增（Linux 平台运行级验证）
 - Linux（Ubuntu 26.04 + GCC 16.2 源码安装 + CMake 4.3.2）全量构建/测试通过：
   Debug/Release 双树 ctest 40/40——**epoll 后端 5 项运行级用例首次真跑**
