@@ -198,6 +198,27 @@ int main() {
         if (!out.contains("HTTP/1.1 413")) return 119;
     }
 
+    // ── 14. 回绕防护：body_limit 不限 + 接近 SIZE_MAX 的声明值不越界 ────
+    {
+        http_session su2(r, 0, 0);         // 0 = 不限（上限即 SIZE_MAX）
+        out.clear();
+        // CL 巨大值：avail 分步比较前 he + 4 + cl 回绕曾误判"数据已够"
+        if (su2.on_bytes("POST /echo HTTP/1.1\r\nHost: b\r\n"
+                         "Content-Length: 18446744073709551615\r\n\r\n",
+                         out, false))
+            return 120;                    // need_more：不产出响应不关闭
+        if (!out.empty()) return 121;
+
+        http_session sc3(r, 0, 0);
+        out.clear();
+        // chunk size = SIZE_MAX：size + 2 回绕曾绕过数据量检查
+        if (sc3.on_bytes("POST /echo HTTP/1.1\r\nHost: b\r\n"
+                         "Transfer-Encoding: chunked\r\n\r\n"
+                         "ffffffffffffffff\r\nab", out, false))
+            return 122;
+        if (!out.empty()) return 123;
+    }
+
     std::println("PROTO EDGE SMOKE: PASS");
     return 0;
 }

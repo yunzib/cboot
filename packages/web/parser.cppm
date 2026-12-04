@@ -105,7 +105,10 @@ public:
         } else {
             const std::size_t cl = hi.content_length;
             if (cl > body_limit_) return result::too_large;
-            if (buf_.size() - pos_ < he - pos_ + 4 + cl) {
+            // 头块后的实际可用字节分步比较（不做加法——cl 接近 SIZE_MAX
+            // 时 he + 4 + cl 回绕会误判"数据已够"→ 越界视图）
+            const std::size_t avail = buf_.size() - (he + 4 - pos_);
+            if (avail < cl) {
                 if (hi.expect_continue) continue_pending_ = true;
                 return result::need_more;
             }
@@ -283,9 +286,14 @@ private:
                 }
                 break;
             }
-            if (chunked_body_.size() + size > body_limit_)
+            // size 单独判限（size + 2 / size + 累计在 size 接近 SIZE_MAX
+            // 时回绕会绕过上限检查 → 越界 append）
+            if (size > body_limit_
+                || chunked_body_.size() + size > body_limit_)
                 return result::too_large;
-            if (buf_.size() - p < size + 2) return result::need_more;
+            // 数据与 CRLF 分步比较（避免 size + 2 回绕）
+            if (buf_.size() - p < size) return result::need_more;
+            if (buf_.size() - p - size < 2) return result::need_more;
             chunked_body_.append(buf_.data() + p, size);
             p += size;
             if (buf_[p] != '\r' || buf_[p + 1] != '\n')

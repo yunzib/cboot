@@ -94,6 +94,12 @@ add_executable(cboot_proto_edge_smoke web/proto_edge_smoke.cpp)
 target_link_libraries(cboot_proto_edge_smoke PRIVATE cboot_web)
 add_test(NAME proto_edge_smoke COMMAND cboot_proto_edge_smoke)
 
+# 解析器 fuzz：语料回归（目录随源码传入）+ 固定 seed 变异循环
+add_executable(cboot_parser_fuzz web/parser_fuzz.cpp)
+target_link_libraries(cboot_parser_fuzz PRIVATE cboot_web)
+add_test(NAME parser_fuzz COMMAND cboot_parser_fuzz
+        ${CMAKE_CURRENT_SOURCE_DIR}/web/fuzz_corpus)
+
 add_executable(cboot_web_middleware_smoke web/middleware_smoke.cpp)
 target_link_libraries(cboot_web_middleware_smoke PRIVATE cboot_web)
 add_test(NAME web_middleware_smoke COMMAND cboot_web_middleware_smoke)

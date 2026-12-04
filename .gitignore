@@ -14,3 +14,4 @@ build-linux-gcc162/
 build-release-linux/
 build-neg-linux/
 build-example-linux/
+test/web/fuzz_corpus
